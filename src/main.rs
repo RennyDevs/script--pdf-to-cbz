@@ -1,0 +1,242 @@
+use anyhow::{Context, Result};
+use clap::Parser;
+use hayro::hayro_interpret::InterpreterSettings;
+use hayro::hayro_syntax::Pdf;
+use hayro::vello_cpu::color::palette::css::WHITE;
+use hayro::{render, PixmapSettings, RenderCache, RenderSettings};
+use image::codecs::jpeg::JpegEncoder;
+use image::ExtendedColorType;
+use rayon::iter::{IntoParallelIterator, ParallelIterator};
+use std::fs;
+use std::path::{Path, PathBuf};
+use walkdir::WalkDir;
+use zip::write::FileOptions;
+
+fn render_pdf_to_images(
+    pdf_path: &Path,
+    output_dir: &Path,
+    dpi: u32,
+    quality: u8,
+) -> Result<usize> {
+    let data = fs::read(pdf_path).with_context(|| format!("Leer {}", pdf_path.display()))?;
+    let pdf = Pdf::new(data).context("Abrir PDF")?;
+    let pages = pdf.pages();
+
+    if pages.is_empty() {
+        return Ok(0);
+    }
+
+    let cache = RenderCache::new();
+    let interpreter_settings = InterpreterSettings::default();
+    let render_settings = RenderSettings::default();
+    let scale = dpi as f32 / 72.0;
+    let pixmap_settings = PixmapSettings {
+        x_scale: scale,
+        y_scale: scale,
+        bg_color: WHITE,
+    };
+
+    for (index, page) in pages.iter().enumerate() {
+        let pixmap = render(
+            page,
+            &cache,
+            &interpreter_settings,
+            &render_settings,
+            &pixmap_settings,
+        );
+        let rgb: Vec<u8> = pixmap
+            .data_as_u8_slice()
+            .chunks_exact(4)
+            .flat_map(|pixel| pixel[..3].iter().copied())
+            .collect();
+        let image_path = output_dir.join(format!("page-{:03}.jpg", index + 1));
+        let image_file = fs::File::create(&image_path)
+            .with_context(|| format!("Crear {}", image_path.display()))?;
+
+        JpegEncoder::new_with_quality(image_file, quality)
+            .encode(
+                &rgb,
+                pixmap.width() as u32,
+                pixmap.height() as u32,
+                ExtendedColorType::Rgb8,
+            )
+            .with_context(|| format!("Codificar {}", image_path.display()))?;
+    }
+
+    Ok(pages.len())
+}
+
+#[derive(Parser, Debug)]
+#[command(author, version, about = "Convierte archivos PDF a CBZ")]
+struct Args {
+    /// Archivo PDF o carpeta de entrada (default: directorio actual)
+    #[arg(index = 1)]
+    input: Option<PathBuf>,
+
+    /// Carpeta de salida para los CBZ (default: directorio actual).
+    /// Si se especifica, se crea si no existe.
+    #[arg(index = 2)]
+    output: Option<PathBuf>,
+
+    #[arg(long = "dpi", default_value = "200")]
+    dpi: u32,
+
+    #[arg(long = "quality", default_value = "90")]
+    quality: u8,
+
+    #[arg(long = "workers", default_value = "4")]
+    workers: usize,
+
+    #[arg(long = "force")]
+    force: bool,
+
+    #[arg(long = "keep-pdf")]
+    keep_pdf: bool,
+}
+
+fn find_pdfs(path: &Path) -> Vec<PathBuf> {
+    let mut pdfs: Vec<PathBuf> = Vec::new();
+
+    if path.is_file() {
+        if path.extension().map_or(false, |ext| ext == "pdf") {
+            pdfs.push(path.to_path_buf());
+        }
+    } else if path.is_dir() {
+        for entry in WalkDir::new(path).into_iter().filter_map(|e| e.ok()) {
+            let p = entry.path();
+            if p.is_file() && p.extension().map_or(false, |ext| ext == "pdf") {
+                pdfs.push(p.to_path_buf());
+            }
+        }
+    }
+
+    pdfs.sort();
+    pdfs
+}
+
+fn pdf_to_cbz(
+    pdf_path: &Path,
+    output_dir: &Path,
+    dpi: u32,
+    quality: u8,
+    force: bool,
+    keep_pdf: bool,
+) -> Result<bool> {
+    let stem = pdf_path
+        .file_stem()
+        .context("Obtener nombre del archivo")?
+        .to_string_lossy();
+
+    let cbz_name = format!("{}.cbz", stem);
+    let cbz_path = output_dir.join(&cbz_name);
+
+    if cbz_path.exists() && !force {
+        eprintln!("⚠️  {} ya existe. Usa --force para sobrescribir.", cbz_name);
+        return Ok(false);
+    }
+
+    // Carpeta temporal para las imágenes de este PDF
+    let temp_dir = output_dir.join(format!("_temp_{}", stem));
+    fs::create_dir_all(&temp_dir)?;
+
+    let image_count = match render_pdf_to_images(pdf_path, &temp_dir, dpi, quality) {
+        Ok(count) => count,
+        Err(error) => {
+            fs::remove_dir_all(&temp_dir)?;
+            return Err(error).with_context(|| format!("Renderizar {}", pdf_path.display()));
+        }
+    };
+
+    if image_count == 0 {
+        eprintln!("⚠️  El PDF {} no generó imágenes.", pdf_path.display());
+        fs::remove_dir_all(&temp_dir)?;
+        return Ok(false);
+    }
+
+    // Comprimir a CBZ (zip)
+    let zip_file = fs::File::create(&cbz_path)?;
+    let mut zip = zip::ZipWriter::new(zip_file);
+    let options = FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+    for entry in WalkDir::new(&temp_dir).into_iter().filter_map(|e| e.ok()) {
+        let path = entry.path();
+        if path.is_file() {
+            let rel = path
+                .strip_prefix(&temp_dir)
+                .context("Calcular ruta relativa")?;
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            zip.start_file(rel_str, options)?;
+            let mut content = fs::File::open(path)?;
+            std::io::copy(&mut content, &mut zip)?;
+        }
+    }
+    zip.finish()?;
+
+    // Limpiar carpeta temporal
+    fs::remove_dir_all(&temp_dir)?;
+
+    if !keep_pdf {
+        fs::remove_file(pdf_path)?;
+    }
+
+    println!("📦 Comprimido: {}", cbz_name);
+    Ok(true)
+}
+
+fn main() {
+    let args = Args::parse();
+
+    let input_path = args
+        .input
+        .unwrap_or_else(|| std::env::current_dir().unwrap());
+    let output_dir = args
+        .output
+        .unwrap_or_else(|| std::env::current_dir().unwrap());
+
+    // Crear directorio de salida si no existe
+    if let Err(e) = fs::create_dir_all(&output_dir) {
+        eprintln!("❌ No se pudo crear el directorio de salida: {}", e);
+        std::process::exit(1);
+    }
+
+    let pdfs = find_pdfs(&input_path);
+    let total = pdfs.len();
+
+    if pdfs.is_empty() {
+        println!("No se encontraron archivos PDF para procesar.");
+        return;
+    }
+
+    println!(
+        "Procesando {} PDFs (dpi={}, quality={}, workers={})",
+        total, args.dpi, args.quality, args.workers
+    );
+
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(args.workers)
+        .build()
+        .unwrap()
+        .install(|| {
+            let ok_count = pdfs
+                .into_par_iter()
+                .filter(|pdf| {
+                    match pdf_to_cbz(
+                        pdf,
+                        &output_dir,
+                        args.dpi,
+                        args.quality,
+                        args.force,
+                        args.keep_pdf,
+                    ) {
+                        Ok(success) => success,
+                        Err(error) => {
+                            eprintln!("❌ Error procesando {}: {:#}", pdf.display(), error);
+                            false
+                        }
+                    }
+                })
+                .count();
+
+            println!("✅ {} convertidos de {}", ok_count, total);
+        });
+}

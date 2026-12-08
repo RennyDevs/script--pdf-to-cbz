@@ -15,28 +15,22 @@ Convierte archivos PDF a formato **CBZ** (ZIP con imágenes comprimidas), ideal 
 
 ## Requisitos
 
-- **Python 3.8+**
-- Dependencias listadas en `requirements.txt`
+- **Rust 1.92+**
+- No se necesita instalar Poppler ni `pdftoppm`: el renderizado PDF está integrado
+  mediante Hayro y se compila junto con el programa.
 
 ## Instalación
 
-### Windows
-
-Ejecuta directamente `run.bat`. El script crea automáticamente un entorno virtual (`.venv/`), instala las dependencias necesarias y ejecuta el programa.
-
-```batch
-run.bat
-```
-
-### Manual (cualquier SO)
+Compila el programa con Cargo:
 
 ```bash
-python -m venv .venv
-source .venv/bin/activate     # Linux/macOS
-# .venv\Scripts\activate      # Windows
+cargo build --release
+```
 
-pip install -r requirements.txt
-python main.py
+Para convertir un PDF o una carpeta, indica la ruta de entrada y la carpeta de salida:
+
+```bash
+cargo run --release -- mis_pdfs mis_cbzs --dpi 200 --quality 90 --keep-pdf
 ```
 
 ## Uso
