@@ -203,6 +203,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "cbzforge"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "hayro",
+ "image",
+ "rayon",
+ "walkdir",
+ "zip",
+]
+
+[[package]]
 name = "cc"
 version = "1.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -772,19 +785,6 @@ dependencies = [
  "hmac",
  "password-hash",
  "sha2",
-]
-
-[[package]]
-name = "pdf-to-cbz"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "hayro",
- "image",
- "rayon",
- "walkdir",
- "zip",
 ]
 
 [[package]]

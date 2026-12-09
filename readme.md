@@ -1,4 +1,4 @@
-# PDF to CBZ
+# CBZForge
 
 Convierte archivos PDF a formato **CBZ** (ZIP con imágenes comprimidas), ideal para usar en lectores de cómics como **YACReader**, **Komga**, **Kavita**, **Ubooquity** y similares.
 
@@ -10,14 +10,13 @@ Convierte archivos PDF a formato **CBZ** (ZIP con imágenes comprimidas), ideal 
 - ✅ Eliminación opcional del PDF original tras la conversión
 - ✅ Sobrescritura forzada de archivos existentes
 - ✅ Soporte para PDFs protegidos (se omiten automáticamente)
-- ✅ Barra de progreso con `tqdm`
-- ✅ Registro detallado de actividades (logging)
+- ✅ **Inversión de colores (efecto negativo)** en las imágenes de salida
+- ✅ Barra de progreso y registro detallado de actividades (logging)
 
 ## Requisitos
 
 - **Rust 1.92+**
-- No se necesita instalar Poppler ni `pdftoppm`: el renderizado PDF está integrado
-  mediante Hayro y se compila junto con el programa.
+- No se necesita instalar Poppler ni `pdftoppm`: el renderizado PDF está integrado mediante Hayro y se compila junto con el programa.
 
 ## Instalación
 
@@ -27,89 +26,92 @@ Compila el programa con Cargo:
 cargo build --release
 ```
 
-Para convertir un PDF o una carpeta, indica la ruta de entrada y la carpeta de salida:
-
-```bash
-cargo run --release -- mis_pdfs mis_cbzs --dpi 200 --quality 90 --keep-pdf
-```
+El binario quedará en `target/release/cbzforge`.
 
 ## Uso
 
-Coloca los archivos PDF en la carpeta `todo/` y ejecuta:
-
 ```bash
-python main.py
+cargo run --release -- <entrada> <salida> [opciones]
 ```
 
-Los archivos CBZ convertidos aparecerán en la carpeta `done/`.
+Los archivos CBZ convertidos aparecerán en la carpeta de salida.
 
 ### Estructura de directorios
 
 ```
-pdf-to-cbz/
-├── main.py              # Script principal
-├── run.bat              # Lanzador para Windows
-├── requirements.txt     # Dependencias
-├── todo/                # Coloca aquí los PDFs a convertir
-├── done/                # Los CBZ convertidos se guardan aquí
-└── .venv/               # Entorno virtual (creado automáticamente)
+cbzforge/
+├── Cargo.toml
+├── Cargo.lock
+├── src/
+│   └── main.rs         # Programa principal (Rust)
+├── color/
+│   └── main.py         # Prueba original de inversión de color (Python)
+├── target/             # Compilado generado por Cargo
+└── readme.md           # Este archivo
 ```
 
 ### Ejemplos
 
-**Uso básico** — convierte todos los PDFs en `todo/`:
+**Uso básico** — convierte todos los PDFs en la carpeta actual:
 
 ```bash
-python main.py
+cargo run --release
 ```
 
-**Especificar directorios personalizados**:
+**Especificar directorios de entrada y salida**:
 
 ```bash
-python main.py -i mis_pdfs -o mis_cbzs
+cargo run --release -- mis_pdfs mis_cbzs
 ```
 
 **Ajustar calidad y resolución**:
 
 ```bash
-python main.py --dpi 300 --quality 95
+cargo run --release -- --dpi 300 --quality 95
 ```
 
 **Procesar con 8 workers en paralelo**:
 
 ```bash
-python main.py --workers 8
+cargo run --release -- --workers 8
 ```
 
 **No eliminar los PDF originales**:
 
 ```bash
-python main.py --keep-pdf
+cargo run --release -- --keep-pdf
 ```
 
 **Sobrescribir CBZs existentes sin preguntar**:
 
 ```bash
-python main.py --force
+cargo run --release -- --force
+```
+
+**Invertir los colores de las páginas (efecto negativo)**:
+
+```bash
+cargo run --release -- --invert
 ```
 
 **Combinar varias opciones**:
 
 ```bash
-python main.py -i comics -o cbzs --dpi 300 --quality 92 --workers 6 --force --keep-pdf
+cargo run --release -- comics cbzs --dpi 300 --quality 92 --workers 6 --force --keep-pdf --invert
 ```
 
 ## Opciones de línea de comandos
 
-| Argumento        | Por defecto | Descripción                                  |
-|------------------|-------------|----------------------------------------------|
-| `-i`, `--input`  | `todo`      | Directorio de entrada con los PDFs           |
-| `-o`, `--output` | `done`      | Directorio de salida para los CBZs           |
-| `--dpi`          | `200`       | Resolución en DPI para la conversión         |
-| `--quality`      | `90`        | Calidad de compresión JPEG (1–100)           |
-| `--workers`      | `4`         | Número de workers en paralelo                |
-| `--force`        | —           | Sobrescribe CBZs existentes sin preguntar    |
-| `--keep-pdf`     | —           | Conserva el PDF original después de convertir|
+| Argumento         | Por defecto | Descripción                                          |
+|-------------------|-------------|------------------------------------------------------|
+| `<entrada>`       | `.`         | Archivo PDF o carpeta con los PDFs a convertir       |
+| `<salida>`        | `.`         | Carpeta donde se guardarán los CBZ                   |
+| `--dpi`           | `200`       | Resolución en DPI para el renderizado                |
+| `--quality`       | `90`        | Calidad de compresión JPEG (1–100)                   |
+| `--workers`       | `4`         | Número de workers en paralelo                        |
+| `--force`         | —           | Sobrescribe CBZs existentes sin preguntar            |
+| `--keep-pdf`      | —           | Conserva el PDF original después de convertir        |
+| `--invert`        | —           | Invierte los colores de cada página (efecto negativo)|
 
 ## Licencia
 

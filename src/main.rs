@@ -17,6 +17,7 @@ fn render_pdf_to_images(
     output_dir: &Path,
     dpi: u32,
     quality: u8,
+    invert: bool,
 ) -> Result<usize> {
     let data = fs::read(pdf_path).with_context(|| format!("Leer {}", pdf_path.display()))?;
     let pdf = Pdf::new(data).context("Abrir PDF")?;
@@ -44,11 +45,16 @@ fn render_pdf_to_images(
             &render_settings,
             &pixmap_settings,
         );
-        let rgb: Vec<u8> = pixmap
+        let mut rgb: Vec<u8> = pixmap
             .data_as_u8_slice()
             .chunks_exact(4)
             .flat_map(|pixel| pixel[..3].iter().copied())
             .collect();
+
+        if invert {
+            rgb = invert_colors_preserving_range(&rgb, pixmap.width() as u32, pixmap.height() as u32);
+        }
+
         let image_path = output_dir.join(format!("page-{:03}.jpg", index + 1));
         let image_file = fs::File::create(&image_path)
             .with_context(|| format!("Crear {}", image_path.display()))?;
@@ -64,6 +70,45 @@ fn render_pdf_to_images(
     }
 
     Ok(pages.len())
+}
+
+/// Invierte los colores de una imagen RGB preservando el rango real de intensidad
+///
+/// Convierte cada píxel a luminancia, normaliza por el mínimo y máximo reales de la
+/// imagen, aplica `1 - norm` y devuelve el resultado al rango original. Si la imagen
+/// es uniforme (sin contraste) se devuelve sin cambios.
+fn invert_colors_preserving_range(rgb: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let total = (width * height) as usize;
+    let mut gray: Vec<f32> = Vec::with_capacity(total);
+
+    for pixel in rgb.chunks_exact(3) {
+        let g = 0.299 * pixel[0] as f32 + 0.587 * pixel[1] as f32 + 0.114 * pixel[2] as f32;
+        gray.push(g);
+    }
+
+    let imin = gray.iter().copied().fold(f32::INFINITY, f32::min);
+    let imax = gray.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+
+    let mut out = Vec::with_capacity(rgb.len());
+
+    if imax == imin {
+        // Imagen sin contraste: el negativo sería igual
+        for &g in &gray {
+            let v = g.clamp(0.0, 255.0) as u8;
+            out.extend_from_slice(&[v, v, v]);
+        }
+    } else {
+        let range = imax - imin;
+        for &g in &gray {
+            let norm = (g - imin) / range;
+            let out_norm = 1.0 - norm;
+            let v = (out_norm * range + imin).clamp(0.0, 255.0) as u8;
+            out.extend_from_slice(&[v, v, v]);
+        }
+    }
+
+    debug_assert_eq!(out.len(), rgb.len(), "{width}x{height}");
+    out
 }
 
 #[derive(Parser, Debug)]
@@ -92,6 +137,10 @@ struct Args {
 
     #[arg(long = "keep-pdf")]
     keep_pdf: bool,
+
+    /// Invierte los colores de cada página (efecto negativo) antes de comprimir
+    #[arg(long = "invert")]
+    invert: bool,
 }
 
 fn find_pdfs(path: &Path) -> Vec<PathBuf> {
@@ -121,6 +170,7 @@ fn pdf_to_cbz(
     quality: u8,
     force: bool,
     keep_pdf: bool,
+    invert: bool,
 ) -> Result<bool> {
     let stem = pdf_path
         .file_stem()
@@ -139,7 +189,7 @@ fn pdf_to_cbz(
     let temp_dir = output_dir.join(format!("_temp_{}", stem));
     fs::create_dir_all(&temp_dir)?;
 
-    let image_count = match render_pdf_to_images(pdf_path, &temp_dir, dpi, quality) {
+    let image_count = match render_pdf_to_images(pdf_path, &temp_dir, dpi, quality, invert) {
         Ok(count) => count,
         Err(error) => {
             fs::remove_dir_all(&temp_dir)?;
@@ -227,6 +277,7 @@ fn main() {
                         args.quality,
                         args.force,
                         args.keep_pdf,
+                        args.invert,
                     ) {
                         Ok(success) => success,
                         Err(error) => {
