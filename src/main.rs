@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use hayro::hayro_interpret::InterpreterSettings;
+use hayro::hayro_syntax::page::Page;
 use hayro::hayro_syntax::Pdf;
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{render, PixmapSettings, RenderCache, RenderSettings};
@@ -10,23 +11,68 @@ use rayon::iter::{
     IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator, ParallelIterator,
 };
 use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 use zip::write::FileOptions;
 
+fn render_page<'a>(
+    index: usize,
+    page: &'a Page<'a>,
+    cache: &RenderCache<'a>,
+    interpreter_settings: &InterpreterSettings,
+    render_settings: &RenderSettings,
+    pixmap_settings: &PixmapSettings,
+    quality: u8,
+    invert: bool,
+) -> Result<(String, Vec<u8>)> {
+    let pixmap = render(
+        page,
+        cache,
+        interpreter_settings,
+        render_settings,
+        pixmap_settings,
+    );
+    let mut rgb: Vec<u8> = pixmap
+        .data_as_u8_slice()
+        .chunks_exact(4)
+        .flat_map(|pixel| pixel[..3].iter().copied())
+        .collect();
+
+    if invert {
+        rgb = invert_colors_preserving_range(
+            &rgb,
+            pixmap.width() as u32,
+            pixmap.height() as u32,
+        );
+    }
+
+    let mut jpeg = Cursor::new(Vec::new());
+    JpegEncoder::new_with_quality(&mut jpeg, quality)
+        .encode(
+            &rgb,
+            pixmap.width() as u32,
+            pixmap.height() as u32,
+            ExtendedColorType::Rgb8,
+        )
+        .with_context(|| format!("Codificar página {}", index + 1))?;
+
+    Ok((format!("page-{:03}.jpg", index + 1), jpeg.into_inner()))
+}
+
 fn render_pdf_to_images(
     pdf_path: &Path,
-    output_dir: &Path,
     dpi: u32,
     quality: u8,
     invert: bool,
-) -> Result<usize> {
+    parallel: bool,
+) -> Result<Vec<(String, Vec<u8>)>> {
     let data = fs::read(pdf_path).with_context(|| format!("Leer {}", pdf_path.display()))?;
     let pdf = Pdf::new(data).context("Abrir PDF")?;
     let pages = pdf.pages();
 
     if pages.is_empty() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
 
     let interpreter_settings = InterpreterSettings::default();
@@ -38,48 +84,45 @@ fn render_pdf_to_images(
         bg_color: WHITE,
     };
 
-    pages
-        .par_iter()
-        .enumerate()
-        .try_for_each(|(index, page)| -> Result<()> {
-            let cache = RenderCache::new();
-            let pixmap = render(
-                page,
-                &cache,
-                &interpreter_settings,
-                &render_settings,
-                &pixmap_settings,
-            );
-            let mut rgb: Vec<u8> = pixmap
-                .data_as_u8_slice()
-                .chunks_exact(4)
-                .flat_map(|pixel| pixel[..3].iter().copied())
-                .collect();
-
-            if invert {
-                rgb = invert_colors_preserving_range(
-                    &rgb,
-                    pixmap.width() as u32,
-                    pixmap.height() as u32,
-                );
-            }
-
-            let image_path = output_dir.join(format!("page-{:03}.jpg", index + 1));
-            let image_file = fs::File::create(&image_path)
-                .with_context(|| format!("Crear {}", image_path.display()))?;
-
-            JpegEncoder::new_with_quality(image_file, quality)
-                .encode(
-                    &rgb,
-                    pixmap.width() as u32,
-                    pixmap.height() as u32,
-                    ExtendedColorType::Rgb8,
+    if parallel {
+        pages
+            .par_iter()
+            .enumerate()
+            .map(|(index, page)| {
+                let cache = RenderCache::new();
+                render_page(
+                    index,
+                    page,
+                    &cache,
+                    &interpreter_settings,
+                    &render_settings,
+                    &pixmap_settings,
+                    quality,
+                    invert,
                 )
-                .with_context(|| format!("Codificar {}", image_path.display()))?;
-            Ok(())
-        })?;
-
-    Ok(pages.len())
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .collect()
+    } else {
+        let cache = RenderCache::new();
+        pages
+            .iter()
+            .enumerate()
+            .map(|(index, page)| {
+                render_page(
+                    index,
+                    page,
+                    &cache,
+                    &interpreter_settings,
+                    &render_settings,
+                    &pixmap_settings,
+                    quality,
+                    invert,
+                )
+            })
+            .collect()
+    }
 }
 
 /// Invierte los colores de una imagen RGB preservando el rango real de intensidad
@@ -181,6 +224,7 @@ fn pdf_to_cbz(
     force: bool,
     keep_pdf: bool,
     invert: bool,
+    workers: usize,
 ) -> Result<bool> {
     let stem = pdf_path
         .file_stem()
@@ -195,21 +239,11 @@ fn pdf_to_cbz(
         return Ok(false);
     }
 
-    // Carpeta temporal para las imágenes de este PDF
-    let temp_dir = output_dir.join(format!("_temp_{}", stem));
-    fs::create_dir_all(&temp_dir)?;
+    let images = render_pdf_to_images(pdf_path, dpi, quality, invert, workers > 1)
+        .with_context(|| format!("Renderizar {}", pdf_path.display()))?;
 
-    let image_count = match render_pdf_to_images(pdf_path, &temp_dir, dpi, quality, invert) {
-        Ok(count) => count,
-        Err(error) => {
-            fs::remove_dir_all(&temp_dir)?;
-            return Err(error).with_context(|| format!("Renderizar {}", pdf_path.display()));
-        }
-    };
-
-    if image_count == 0 {
+    if images.is_empty() {
         eprintln!("⚠️  El PDF {} no generó imágenes.", pdf_path.display());
-        fs::remove_dir_all(&temp_dir)?;
         return Ok(false);
     }
 
@@ -218,22 +252,11 @@ fn pdf_to_cbz(
     let mut zip = zip::ZipWriter::new(zip_file);
     let options = FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
 
-    for entry in WalkDir::new(&temp_dir).into_iter().filter_map(|e| e.ok()) {
-        let path = entry.path();
-        if path.is_file() {
-            let rel = path
-                .strip_prefix(&temp_dir)
-                .context("Calcular ruta relativa")?;
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            zip.start_file(rel_str, options)?;
-            let mut content = fs::File::open(path)?;
-            std::io::copy(&mut content, &mut zip)?;
-        }
+    for (name, content) in images {
+        zip.start_file(name, options)?;
+        std::io::copy(&mut Cursor::new(content), &mut zip)?;
     }
     zip.finish()?;
-
-    // Limpiar carpeta temporal
-    fs::remove_dir_all(&temp_dir)?;
 
     if !keep_pdf {
         fs::remove_file(pdf_path)?;
@@ -288,6 +311,7 @@ fn main() {
                         args.force,
                         args.keep_pdf,
                         args.invert,
+                        args.workers,
                     ) {
                         Ok(success) => success,
                         Err(error) => {
