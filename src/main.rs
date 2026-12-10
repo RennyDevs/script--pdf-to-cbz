@@ -6,7 +6,9 @@ use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{render, PixmapSettings, RenderCache, RenderSettings};
 use image::codecs::jpeg::JpegEncoder;
 use image::ExtendedColorType;
-use rayon::iter::{IntoParallelIterator, ParallelIterator};
+use rayon::iter::{
+    IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator, ParallelIterator,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
@@ -27,7 +29,6 @@ fn render_pdf_to_images(
         return Ok(0);
     }
 
-    let cache = RenderCache::new();
     let interpreter_settings = InterpreterSettings::default();
     let render_settings = RenderSettings::default();
     let scale = dpi as f32 / 72.0;
@@ -37,37 +38,46 @@ fn render_pdf_to_images(
         bg_color: WHITE,
     };
 
-    for (index, page) in pages.iter().enumerate() {
-        let pixmap = render(
-            page,
-            &cache,
-            &interpreter_settings,
-            &render_settings,
-            &pixmap_settings,
-        );
-        let mut rgb: Vec<u8> = pixmap
-            .data_as_u8_slice()
-            .chunks_exact(4)
-            .flat_map(|pixel| pixel[..3].iter().copied())
-            .collect();
+    pages
+        .par_iter()
+        .enumerate()
+        .try_for_each(|(index, page)| -> Result<()> {
+            let cache = RenderCache::new();
+            let pixmap = render(
+                page,
+                &cache,
+                &interpreter_settings,
+                &render_settings,
+                &pixmap_settings,
+            );
+            let mut rgb: Vec<u8> = pixmap
+                .data_as_u8_slice()
+                .chunks_exact(4)
+                .flat_map(|pixel| pixel[..3].iter().copied())
+                .collect();
 
-        if invert {
-            rgb = invert_colors_preserving_range(&rgb, pixmap.width() as u32, pixmap.height() as u32);
-        }
+            if invert {
+                rgb = invert_colors_preserving_range(
+                    &rgb,
+                    pixmap.width() as u32,
+                    pixmap.height() as u32,
+                );
+            }
 
-        let image_path = output_dir.join(format!("page-{:03}.jpg", index + 1));
-        let image_file = fs::File::create(&image_path)
-            .with_context(|| format!("Crear {}", image_path.display()))?;
+            let image_path = output_dir.join(format!("page-{:03}.jpg", index + 1));
+            let image_file = fs::File::create(&image_path)
+                .with_context(|| format!("Crear {}", image_path.display()))?;
 
-        JpegEncoder::new_with_quality(image_file, quality)
-            .encode(
-                &rgb,
-                pixmap.width() as u32,
-                pixmap.height() as u32,
-                ExtendedColorType::Rgb8,
-            )
-            .with_context(|| format!("Codificar {}", image_path.display()))?;
-    }
+            JpegEncoder::new_with_quality(image_file, quality)
+                .encode(
+                    &rgb,
+                    pixmap.width() as u32,
+                    pixmap.height() as u32,
+                    ExtendedColorType::Rgb8,
+                )
+                .with_context(|| format!("Codificar {}", image_path.display()))?;
+            Ok(())
+        })?;
 
     Ok(pages.len())
 }
