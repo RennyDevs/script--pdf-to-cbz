@@ -11,6 +11,8 @@ Convierte archivos PDF a formato **CBZ** (ZIP con imágenes comprimidas), ideal 
 - ✅ Sobrescritura forzada de archivos existentes
 - ✅ Soporte para PDFs protegidos (se omiten automáticamente)
 - ✅ **Inversión de colores (efecto negativo)** en las imágenes de salida
+- ✅ **Filtros de calidad de imagen**: escala de grises, binarización blanco/negro y ajuste de brillo/contraste/gamma
+- ✅ **Control de DPI por archivo** mediante archivo de configuración (`--dpi-config`)
 - ✅ Barra de progreso y registro detallado de actividades (logging)
 
 ## Requisitos
@@ -94,11 +96,50 @@ cargo run --release -- --force
 cargo run --release -- --invert
 ```
 
+**Convertir a escala de grises (sin inversión)**:
+
+```bash
+cargo run --release -- --grayscale
+```
+
+**Binarización blanco/negro** (útil para cómics en blanco y negro):
+
+```bash
+cargo run --release -- --threshold 128
+```
+
+**Ajustar brillo, contraste y gamma**:
+
+```bash
+cargo run --release -- --brightness 10 --contrast 1.2 --gamma 0.9
+```
+
+**Sobrescribir DPI para un PDF concreto** mediante archivo de configuración:
+
+`dpi.config`:
+```
+mi_archivo.pdf=300
+otro.pdf=150
+```
+
+```bash
+cargo run --release -- --dpi-config dpi.config
+```
+
 **Combinar varias opciones**:
 
 ```bash
-cargo run --release -- comics cbzs --dpi 300 --quality 92 --workers 6 --force --keep-pdf --invert
+cargo run --release -- comics cbzs --dpi 300 --quality 92 --workers 6 --force --keep-pdf --invert --grayscale
 ```
+
+## Calidad de imagen
+
+Se aplican los filtros en este orden sobre cada página renderizada:
+
+1. **Escala de grises** (`--grayscale`) — convierte a gris con luminancia ponderada.
+2. **Brillo / contraste / gamma** (`--brightness`, `--contrast`, `--gamma`) — ajuste vía tabla de búsqueda.
+3. **Binarización blanco/negro** (`--threshold <0-255>`) — píxeles con luminancia ≥ umbral se vuelven blancos, el resto negros.
+4. **Inversión** (`--invert`) — si está activa, se aplica al final sobre el resultado de los filtros anteriores.
 
 ## Opciones de línea de comandos
 
@@ -112,6 +153,12 @@ cargo run --release -- comics cbzs --dpi 300 --quality 92 --workers 6 --force --
 | `--force`         | —           | Sobrescribe CBZs existentes sin preguntar            |
 | `--keep-pdf`      | —           | Conserva el PDF original después de convertir        |
 | `--invert`        | —           | Invierte los colores de cada página (efecto negativo)|
+| `--grayscale`     | —           | Convierte las páginas a escala de grises sin inversión |
+| `--threshold`     | —           | Umbral binarización blanco/negro (0–255)              |
+| `--brightness`    | `0`         | Ajuste de brillo en porcentaje (-100 a 100)           |
+| `--contrast`      | `1.0`       | Factor de contraste (1.0 = sin cambio)                |
+| `--gamma`         | `1.0`       | Corrección gamma (1.0 = sin cambio)                   |
+| `--dpi-config`    | —           | Archivo con sobrescritura de DPI por PDF (`nombre.pdf=300`)|
 
 ## Licencia
 

@@ -2,15 +2,17 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::page::Page;
-use hayro::hayro_syntax::Pdf;
+use hayro::hayro_syntax::{DecryptionError, Pdf};
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{render, PixmapSettings, RenderCache, RenderSettings};
 use image::codecs::jpeg::JpegEncoder;
 use image::ExtendedColorType;
+use indicatif::{ProgressBar, ProgressStyle};
 use rayon::iter::{
     IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator, ParallelIterator,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::error::Error;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -28,6 +30,12 @@ fn render_page<'a>(
     invert: bool,
     invert_pages: &HashSet<usize>,
     invert_threshold: f32,
+    grayscale: bool,
+    threshold: Option<u8>,
+    brightness: f32,
+    contrast: f32,
+    gamma: f32,
+    progress: Option<&ProgressBar>,
 ) -> Result<(String, Vec<u8>)> {
     let pixmap = render(
         page,
@@ -41,6 +49,17 @@ fn render_page<'a>(
         .chunks_exact(4)
         .flat_map(|pixel| pixel[..3].iter().copied())
         .collect();
+
+    // Filtros de calidad de imagen (aplicados antes de la inversión).
+    if grayscale {
+        to_grayscale(&mut rgb);
+    }
+    if brightness != 0.0 || contrast != 1.0 || gamma != 1.0 {
+        adjust_brightness_contrast_gamma(&mut rgb, brightness, contrast, gamma);
+    }
+    if let Some(t) = threshold {
+        binarize(&mut rgb, t);
+    }
 
     let page_number = index + 1;
     let should_invert = invert
@@ -61,6 +80,10 @@ fn render_page<'a>(
         )
         .with_context(|| format!("Codificar página {}", index + 1))?;
 
+    if let Some(pb) = progress {
+        pb.inc(1);
+    }
+
     Ok((format!("page-{:03}.jpg", index + 1), jpeg.into_inner()))
 }
 
@@ -71,15 +94,46 @@ fn render_pdf_to_images(
     invert: bool,
     invert_pages: &HashSet<usize>,
     invert_threshold: f32,
+    grayscale: bool,
+    threshold: Option<u8>,
+    brightness: f32,
+    contrast: f32,
+    gamma: f32,
     parallel: bool,
 ) -> Result<Vec<(String, Vec<u8>)>> {
     let data = fs::read(pdf_path).with_context(|| format!("Leer {}", pdf_path.display()))?;
-    let pdf = Pdf::new(data).context("Abrir PDF")?;
+    let pdf = match Pdf::new(data) {
+        Ok(pdf) => pdf,
+        Err(e) => {
+            // detectar PDFs protegidos/cifrados y reportarlo.
+            let dec_error = e
+                .source()
+                .and_then(|source| source.downcast_ref::<DecryptionError>().copied());
+            if let Some(error) = dec_error {
+                return Err(anyhow::anyhow!(
+                    "PDF protegido/cifrado ({}): se omite este archivo.",
+                    encryption_reason(error)
+                ))
+                .with_context(|| format!("Abrir {}", pdf_path.display()));
+            }
+            return Err(e).with_context(|| format!("Abrir {}", pdf_path.display()));
+        }
+    };
     let pages = pdf.pages();
 
     if pages.is_empty() {
         return Ok(Vec::new());
     }
+
+    // barra de progreso por PDF (páginas renderizadas).
+    let page_bar = ProgressBar::new(pages.len() as u64);
+    page_bar.set_style(
+        ProgressStyle::default_bar()
+            .template("[{elapsed_precise}] {bar:40.cyan/blue} {pos}/{len} páginas ({msg})")
+            .unwrap()
+            .progress_chars("#>-"),
+    );
+    page_bar.set_message(pdf_path.file_name().unwrap_or_default().to_string_lossy().to_string());
 
     let interpreter_settings = InterpreterSettings::default();
     let render_settings = RenderSettings::default();
@@ -91,7 +145,7 @@ fn render_pdf_to_images(
     };
 
     if parallel {
-        pages
+        let result = pages
             .par_iter()
             .enumerate()
             .map(|(index, page)| {
@@ -107,14 +161,22 @@ fn render_pdf_to_images(
                     invert,
                     invert_pages,
                     invert_threshold,
+                    grayscale,
+                    threshold,
+                    brightness,
+                    contrast,
+                    gamma,
+                    Some(&page_bar),
                 )
             })
             .collect::<Vec<_>>()
             .into_iter()
-            .collect()
+            .collect();
+        page_bar.finish_and_clear();
+        result
     } else {
         let cache = RenderCache::new();
-        pages
+        let result = pages
             .iter()
             .enumerate()
             .map(|(index, page)| {
@@ -129,9 +191,17 @@ fn render_pdf_to_images(
                     invert,
                     invert_pages,
                     invert_threshold,
+                    grayscale,
+                    threshold,
+                    brightness,
+                    contrast,
+                    gamma,
+                    Some(&page_bar),
                 )
             })
-            .collect()
+            .collect();
+        page_bar.finish_and_clear();
+        result
     }
 }
 
@@ -188,6 +258,53 @@ fn invert_colors_preserving_range(rgb: &[u8], width: u32, height: u32) -> Vec<u8
     out
 }
 
+/// Convierte una imagen RGB a escala de grises (luminancia ponderada) sin
+/// invertir los colores. Cada canal R, G, B se establece al mismo valor gris.
+fn to_grayscale(rgb: &mut [u8]) {
+    for pixel in rgb.chunks_exact_mut(3) {
+        let gray = (0.299 * pixel[0] as f32 + 0.587 * pixel[1] as f32 + 0.114 * pixel[2] as f32) as u8;
+        pixel[0] = gray;
+        pixel[1] = gray;
+        pixel[2] = gray;
+    }
+}
+
+/// Ajuste combinado de brillo, contraste y gamma sobre una imagen RGB usando
+/// una tabla de búsqueda (LUT) por canal.
+///
+/// - `brightness`: desplazamiento aditivo en porcentaje (-100..=100).
+/// - `contrast`: factor de contraste alrededor del punto medio 0.5 (1.0 = sin cambio).
+/// - `gamma`: corrección gamma (1.0 = sin cambio; <1 aclara, >1 oscurece).
+fn adjust_brightness_contrast_gamma(rgb: &mut [u8], brightness: f32, contrast: f32, gamma: f32) {
+    let mut lut = [0u8; 256];
+    for i in 0..=255u8 {
+        let mut v = i as f32 / 255.0;
+        v = (v - 0.5) * contrast + 0.5;
+        v = v + brightness / 100.0;
+        if gamma > 0.0 {
+            v = v.powf(1.0 / gamma);
+        }
+        lut[i as usize] = (v.clamp(0.0, 1.0) * 255.0) as u8;
+    }
+    for pixel in rgb.chunks_exact_mut(3) {
+        pixel[0] = lut[pixel[0] as usize];
+        pixel[1] = lut[pixel[1] as usize];
+        pixel[2] = lut[pixel[2] as usize];
+    }
+}
+
+/// Binarización blanco/negro. Cada píxel se vuelve blanco (255) si su
+/// luminancia es mayor o igual al umbral, o negro (0) en caso contrario.
+fn binarize(rgb: &mut [u8], threshold: u8) {
+    for pixel in rgb.chunks_exact_mut(3) {
+        let gray = (0.299 * pixel[0] as f32 + 0.587 * pixel[1] as f32 + 0.114 * pixel[2] as f32) as u8;
+        let v = if gray >= threshold { 255 } else { 0 };
+        pixel[0] = v;
+        pixel[1] = v;
+        pixel[2] = v;
+    }
+}
+
 /// Devuelve la luminancia promedio normalizada (0.0-1.0) de una imagen RGB.
 fn average_luminance(rgb: &[u8]) -> f32 {
     let mut sum: f32 = 0.0;
@@ -210,6 +327,47 @@ fn meets_threshold(rgb: &[u8], threshold: f32) -> bool {
         return true;
     }
     average_luminance(rgb) > threshold
+}
+
+/// Descripción de por qué un PDF cifrado no puede leerse.
+fn encryption_reason(error: DecryptionError) -> &'static str {
+    match error {
+        DecryptionError::PasswordProtected => {
+            "requiere contraseña (o la contraseña proporcionada es incorrecta)"
+        }
+        DecryptionError::InvalidEncryption => "cifrado no válido o dañado",
+        DecryptionError::UnsupportedAlgorithm => "algoritmo de cifrado no soportado",
+    }
+}
+
+/// Parsea un archivo de configuración de DPI por archivo PDF.
+///
+/// Formato: una entrada por línea, `nombre.pdf=300`. Las líneas en blanco y
+/// las que comienzan con `#` se ignoran. La clave es el nombre del archivo
+/// (con extensión).
+fn parse_dpi_config(path: &Path) -> Result<HashMap<String, u32>> {
+    let mut map = HashMap::new();
+    if !path.exists() {
+        return Ok(map);
+    }
+    let content = fs::read_to_string(path)
+        .with_context(|| format!("Leer configuración de DPI {}", path.display()))?;
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((name, dpi)) = line.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        let dpi: u32 = dpi
+            .trim()
+            .parse()
+            .with_context(|| format!("DPI inválido en '{line}'"))?;
+        map.insert(name.to_string(), dpi);
+    }
+    Ok(map)
 }
 
 #[derive(Parser, Debug)]
@@ -252,6 +410,32 @@ struct Args {
     /// página supera este valor.
     #[arg(long = "invert-threshold", default_value = "0.0")]
     invert_threshold: f32,
+
+    /// Convierte las páginas a escala de grises sin invertir los colores.
+    #[arg(long = "grayscale")]
+    grayscale: bool,
+
+    /// Umbral de binarización blanco/negro (0-255). Los píxeles con luminancia
+    /// >= umbral se vuelven blancos, el resto negros. Desactivado por defecto.
+    #[arg(long = "threshold")]
+    threshold: Option<u8>,
+
+    /// Ajuste de brillo en porcentaje (-100..=100, 0 = sin cambio).
+    #[arg(long = "brightness", default_value = "0")]
+    brightness: f32,
+
+    /// Factor de contraste (1.0 = sin cambio; >1 aumenta el contraste).
+    #[arg(long = "contrast", default_value = "1.0")]
+    contrast: f32,
+
+    /// Corrección gamma (1.0 = sin cambio; <1 aclara, >1 oscurece).
+    #[arg(long = "gamma", default_value = "1.0")]
+    gamma: f32,
+
+    /// Archivo de configuración con sobrescritura de DPI por PDF
+    /// (formato: `nombre.pdf=300`, una entrada por línea).
+    #[arg(long = "dpi-config")]
+    dpi_config: Option<PathBuf>,
 }
 
 fn find_pdfs(path: &Path) -> Vec<PathBuf> {
@@ -284,6 +468,12 @@ fn pdf_to_cbz(
     invert: bool,
     invert_pages: &HashSet<usize>,
     invert_threshold: f32,
+    grayscale: bool,
+    threshold: Option<u8>,
+    brightness: f32,
+    contrast: f32,
+    gamma: f32,
+    dpi_override: Option<u32>,
     workers: usize,
 ) -> Result<bool> {
     let stem = pdf_path
@@ -299,14 +489,22 @@ fn pdf_to_cbz(
         return Ok(false);
     }
 
+    // Sobrescribir DPI por archivo si hay una entrada en la configuración.
+    let effective_dpi = dpi_override.unwrap_or(dpi);
+
     let invert_pages_set: HashSet<usize> = invert_pages.iter().copied().collect();
     let images = render_pdf_to_images(
         pdf_path,
-        dpi,
+        effective_dpi,
         quality,
         invert,
         &invert_pages_set,
         invert_threshold,
+        grayscale,
+        threshold,
+        brightness,
+        contrast,
+        gamma,
         workers > 1,
     )
     .with_context(|| format!("Renderizar {}", pdf_path.display()))?;
@@ -364,7 +562,27 @@ fn main() {
         total, args.dpi, args.quality, args.workers
     );
 
+    // barra de progreso global (PDFs completados).
+    let global_bar = ProgressBar::new(total as u64);
+    global_bar.set_style(
+        ProgressStyle::default_bar()
+            .template("[{elapsed_precise}] {bar:40.green/white} {pos}/{len} PDFs ({msg})")
+            .unwrap()
+            .progress_chars("#>-"),
+    );
+
     let invert_pages_set: HashSet<usize> = args.invert_pages.iter().copied().collect();
+
+    // Leer configuración de DPI por archivo si se proporciona.
+    let dpi_config = args
+        .dpi_config
+        .as_ref()
+        .map(|p| parse_dpi_config(p.as_path()))
+        .transpose()
+        .unwrap_or_else(|e| {
+            eprintln!("⚠️  No se pudo leer el archivo de configuración de DPI: {e}");
+            None
+        });
 
     rayon::ThreadPoolBuilder::new()
         .num_threads(args.workers)
@@ -374,7 +592,14 @@ fn main() {
             let ok_count = pdfs
                 .into_par_iter()
                 .filter(|pdf| {
-                    match pdf_to_cbz(
+                    let dpi_override = dpi_config
+                        .as_ref()
+                        .and_then(|map| {
+                            pdf.file_name()
+                                .and_then(|n| n.to_str())
+                                .and_then(|name| map.get(name).copied())
+                        });
+                    let result = match pdf_to_cbz(
                         pdf,
                         &output_dir,
                         args.dpi,
@@ -384,6 +609,12 @@ fn main() {
                         args.invert,
                         &invert_pages_set,
                         args.invert_threshold,
+                        args.grayscale,
+                        args.threshold,
+                        args.brightness,
+                        args.contrast,
+                        args.gamma,
+                        dpi_override,
                         args.workers,
                     ) {
                         Ok(success) => success,
@@ -391,10 +622,13 @@ fn main() {
                             eprintln!("❌ Error procesando {}: {:#}", pdf.display(), error);
                             false
                         }
-                    }
+                    };
+                    global_bar.inc(1);
+                    result
                 })
                 .count();
 
+            global_bar.finish_and_clear();
             println!("✅ {} convertidos de {}", ok_count, total);
         });
 }
