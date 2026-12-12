@@ -7,7 +7,7 @@ use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{render, PixmapSettings, RenderCache, RenderSettings};
 use image::codecs::jpeg::JpegEncoder;
 use image::ExtendedColorType;
-use indicatif::{ProgressBar, ProgressStyle};
+use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use rayon::iter::{
     IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator, ParallelIterator,
 };
@@ -100,6 +100,7 @@ fn render_pdf_to_images(
     contrast: f32,
     gamma: f32,
     parallel: bool,
+    progress: &MultiProgress,
 ) -> Result<Vec<(String, Vec<u8>)>> {
     let data = fs::read(pdf_path).with_context(|| format!("Leer {}", pdf_path.display()))?;
     let pdf = match Pdf::new(data) {
@@ -126,7 +127,7 @@ fn render_pdf_to_images(
     }
 
     // barra de progreso por PDF (páginas renderizadas).
-    let page_bar = ProgressBar::new(pages.len() as u64);
+    let page_bar = progress.add(ProgressBar::new(pages.len() as u64));
     page_bar.set_style(
         ProgressStyle::default_bar()
             .template("[{elapsed_precise}] {bar:40.cyan/blue} {pos}/{len} páginas ({msg})")
@@ -475,6 +476,7 @@ fn pdf_to_cbz(
     gamma: f32,
     dpi_override: Option<u32>,
     workers: usize,
+    progress: &MultiProgress,
 ) -> Result<bool> {
     let stem = pdf_path
         .file_stem()
@@ -485,7 +487,9 @@ fn pdf_to_cbz(
     let cbz_path = output_dir.join(&cbz_name);
 
     if cbz_path.exists() && !force {
-        eprintln!("⚠️  {} ya existe. Usa --force para sobrescribir.", cbz_name);
+        progress.suspend(|| {
+            eprintln!("⚠️  {} ya existe. Usa --force para sobrescribir.", cbz_name)
+        });
         return Ok(false);
     }
 
@@ -506,11 +510,14 @@ fn pdf_to_cbz(
         contrast,
         gamma,
         workers > 1,
+        progress,
     )
     .with_context(|| format!("Renderizar {}", pdf_path.display()))?;
 
     if images.is_empty() {
-        eprintln!("⚠️  El PDF {} no generó imágenes.", pdf_path.display());
+        progress.suspend(|| {
+            eprintln!("⚠️  El PDF {} no generó imágenes.", pdf_path.display())
+        });
         return Ok(false);
     }
 
@@ -529,7 +536,7 @@ fn pdf_to_cbz(
         fs::remove_file(pdf_path)?;
     }
 
-    println!("📦 Comprimido: {}", cbz_name);
+    progress.suspend(|| println!("📦 Comprimido: {}", cbz_name));
     Ok(true)
 }
 
@@ -563,7 +570,8 @@ fn main() {
     );
 
     // barra de progreso global (PDFs completados).
-    let global_bar = ProgressBar::new(total as u64);
+    let progress = MultiProgress::new();
+    let global_bar = progress.add(ProgressBar::new(total as u64));
     global_bar.set_style(
         ProgressStyle::default_bar()
             .template("[{elapsed_precise}] {bar:40.green/white} {pos}/{len} PDFs ({msg})")
@@ -616,10 +624,17 @@ fn main() {
                         args.gamma,
                         dpi_override,
                         args.workers,
+                        &progress,
                     ) {
                         Ok(success) => success,
                         Err(error) => {
-                            eprintln!("❌ Error procesando {}: {:#}", pdf.display(), error);
+                            progress.suspend(|| {
+                                eprintln!(
+                                    "❌ Error procesando {}: {:#}",
+                                    pdf.display(),
+                                    error
+                                )
+                            });
                             false
                         }
                     };
