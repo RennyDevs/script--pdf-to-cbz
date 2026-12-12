@@ -10,6 +10,7 @@ use image::ExtendedColorType;
 use rayon::iter::{
     IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator, ParallelIterator,
 };
+use std::collections::HashSet;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -25,6 +26,8 @@ fn render_page<'a>(
     pixmap_settings: &PixmapSettings,
     quality: u8,
     invert: bool,
+    invert_pages: &HashSet<usize>,
+    invert_threshold: f32,
 ) -> Result<(String, Vec<u8>)> {
     let pixmap = render(
         page,
@@ -39,12 +42,13 @@ fn render_page<'a>(
         .flat_map(|pixel| pixel[..3].iter().copied())
         .collect();
 
-    if invert {
-        rgb = invert_colors_preserving_range(
-            &rgb,
-            pixmap.width() as u32,
-            pixmap.height() as u32,
-        );
+    let page_number = index + 1;
+    let should_invert = invert
+        && (invert_pages.is_empty() || invert_pages.contains(&page_number))
+        && meets_threshold(&rgb, invert_threshold);
+
+    if should_invert {
+        rgb = invert_colors_preserving_range(&rgb, pixmap.width() as u32, pixmap.height() as u32);
     }
 
     let mut jpeg = Cursor::new(Vec::new());
@@ -65,6 +69,8 @@ fn render_pdf_to_images(
     dpi: u32,
     quality: u8,
     invert: bool,
+    invert_pages: &HashSet<usize>,
+    invert_threshold: f32,
     parallel: bool,
 ) -> Result<Vec<(String, Vec<u8>)>> {
     let data = fs::read(pdf_path).with_context(|| format!("Leer {}", pdf_path.display()))?;
@@ -99,6 +105,8 @@ fn render_pdf_to_images(
                     &pixmap_settings,
                     quality,
                     invert,
+                    invert_pages,
+                    invert_threshold,
                 )
             })
             .collect::<Vec<_>>()
@@ -119,49 +127,89 @@ fn render_pdf_to_images(
                     &pixmap_settings,
                     quality,
                     invert,
+                    invert_pages,
+                    invert_threshold,
                 )
             })
             .collect()
     }
 }
 
-/// Invierte los colores de una imagen RGB preservando el rango real de intensidad
+/// Invierte los colores de una imagen RGB preservando el rango de intensidad de
+/// cada canal y manteniendo el color original (no escala de grises).
 ///
-/// Convierte cada píxel a luminancia, normaliza por el mínimo y máximo reales de la
-/// imagen, aplica `1 - norm` y devuelve el resultado al rango original. Si la imagen
-/// es uniforme (sin contraste) se devuelve sin cambios.
+/// Cada canal R, G, B se invierte por separado: se normaliza por el mínimo y
+/// máximos reales de ese canal, se aplica `1 - norm` y se devuelve al rango
+/// original. Si un canal es uniforme (sin contraste) se deja sin cambios.
 fn invert_colors_preserving_range(rgb: &[u8], width: u32, height: u32) -> Vec<u8> {
     let total = (width * height) as usize;
-    let mut gray: Vec<f32> = Vec::with_capacity(total);
+
+    let mut r_vals: Vec<f32> = Vec::with_capacity(total);
+    let mut g_vals: Vec<f32> = Vec::with_capacity(total);
+    let mut b_vals: Vec<f32> = Vec::with_capacity(total);
 
     for pixel in rgb.chunks_exact(3) {
-        let g = 0.299 * pixel[0] as f32 + 0.587 * pixel[1] as f32 + 0.114 * pixel[2] as f32;
-        gray.push(g);
+        r_vals.push(pixel[0] as f32);
+        g_vals.push(pixel[1] as f32);
+        b_vals.push(pixel[2] as f32);
     }
 
-    let imin = gray.iter().copied().fold(f32::INFINITY, f32::min);
-    let imax = gray.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let channel_range = |vals: &[f32]| -> (f32, f32) {
+        vals.iter()
+            .copied()
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(mn, mx), v| {
+                (mn.min(v), mx.max(v))
+            })
+    };
+
+    let (r_min, r_max) = channel_range(&r_vals);
+    let (g_min, g_max) = channel_range(&g_vals);
+    let (b_min, b_max) = channel_range(&b_vals);
+
+    let invert_channel = |v: f32, vmin: f32, vmax: f32| -> u8 {
+        if vmax == vmin {
+            // Canal sin contraste: se deja igual
+            return v.clamp(0.0, 255.0) as u8;
+        }
+        let range = vmax - vmin;
+        let norm = (v - vmin) / range;
+        let out_norm = 1.0 - norm;
+        (out_norm * range + vmin).clamp(0.0, 255.0) as u8
+    };
 
     let mut out = Vec::with_capacity(rgb.len());
-
-    if imax == imin {
-        // Imagen sin contraste: el negativo sería igual
-        for &g in &gray {
-            let v = g.clamp(0.0, 255.0) as u8;
-            out.extend_from_slice(&[v, v, v]);
-        }
-    } else {
-        let range = imax - imin;
-        for &g in &gray {
-            let norm = (g - imin) / range;
-            let out_norm = 1.0 - norm;
-            let v = (out_norm * range + imin).clamp(0.0, 255.0) as u8;
-            out.extend_from_slice(&[v, v, v]);
-        }
+    for i in 0..total {
+        out.push(invert_channel(r_vals[i], r_min, r_max));
+        out.push(invert_channel(g_vals[i], g_min, g_max));
+        out.push(invert_channel(b_vals[i], b_min, b_max));
     }
 
     debug_assert_eq!(out.len(), rgb.len(), "{width}x{height}");
     out
+}
+
+/// Devuelve la luminancia promedio normalizada (0.0-1.0) de una imagen RGB.
+fn average_luminance(rgb: &[u8]) -> f32 {
+    let mut sum: f32 = 0.0;
+    let mut count: usize = 0;
+    for pixel in rgb.chunks_exact(3) {
+        let g = 0.299 * pixel[0] as f32 + 0.587 * pixel[1] as f32 + 0.114 * pixel[2] as f32;
+        sum += g;
+        count += 1;
+    }
+    if count == 0 {
+        return 0.0;
+    }
+    (sum / count as f32) / 255.0
+}
+
+/// Indica si la página cumple el umbral de brillo para ser invertida.
+/// Si `threshold <= 0.0`, siempre devuelve true.
+fn meets_threshold(rgb: &[u8], threshold: f32) -> bool {
+    if threshold <= 0.0 {
+        return true;
+    }
+    average_luminance(rgb) > threshold
 }
 
 #[derive(Parser, Debug)]
@@ -179,7 +227,7 @@ struct Args {
     #[arg(long = "dpi", default_value = "200")]
     dpi: u32,
 
-    #[arg(long = "quality", default_value = "90")]
+    #[arg(long = "quality", default_value = "10")]
     quality: u8,
 
     #[arg(long = "workers", default_value = "4")]
@@ -194,6 +242,16 @@ struct Args {
     /// Invierte los colores de cada página (efecto negativo) antes de comprimir
     #[arg(long = "invert")]
     invert: bool,
+
+    /// Páginas específicas a invertir (1-indexed, separadas por coma, ej: 1,3,5).
+    /// Si se omite con --invert, se aplican a todas las páginas.
+    #[arg(long = "invert-pages", value_delimiter = ',')]
+    invert_pages: Vec<usize>,
+
+    /// Umbral de brillo (0.0-1.0): solo invierte si la luminancia promedio de la
+    /// página supera este valor.
+    #[arg(long = "invert-threshold", default_value = "0.0")]
+    invert_threshold: f32,
 }
 
 fn find_pdfs(path: &Path) -> Vec<PathBuf> {
@@ -224,6 +282,8 @@ fn pdf_to_cbz(
     force: bool,
     keep_pdf: bool,
     invert: bool,
+    invert_pages: &HashSet<usize>,
+    invert_threshold: f32,
     workers: usize,
 ) -> Result<bool> {
     let stem = pdf_path
@@ -239,8 +299,17 @@ fn pdf_to_cbz(
         return Ok(false);
     }
 
-    let images = render_pdf_to_images(pdf_path, dpi, quality, invert, workers > 1)
-        .with_context(|| format!("Renderizar {}", pdf_path.display()))?;
+    let invert_pages_set: HashSet<usize> = invert_pages.iter().copied().collect();
+    let images = render_pdf_to_images(
+        pdf_path,
+        dpi,
+        quality,
+        invert,
+        &invert_pages_set,
+        invert_threshold,
+        workers > 1,
+    )
+    .with_context(|| format!("Renderizar {}", pdf_path.display()))?;
 
     if images.is_empty() {
         eprintln!("⚠️  El PDF {} no generó imágenes.", pdf_path.display());
@@ -295,6 +364,8 @@ fn main() {
         total, args.dpi, args.quality, args.workers
     );
 
+    let invert_pages_set: HashSet<usize> = args.invert_pages.iter().copied().collect();
+
     rayon::ThreadPoolBuilder::new()
         .num_threads(args.workers)
         .build()
@@ -311,6 +382,8 @@ fn main() {
                         args.force,
                         args.keep_pdf,
                         args.invert,
+                        &invert_pages_set,
+                        args.invert_threshold,
                         args.workers,
                     ) {
                         Ok(success) => success,
