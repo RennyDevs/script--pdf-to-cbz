@@ -11,6 +11,7 @@ use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use rayon::iter::{
     IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator, ParallelIterator,
 };
+use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fs;
@@ -371,6 +372,62 @@ fn parse_dpi_config(path: &Path) -> Result<HashMap<String, u32>> {
     Ok(map)
 }
 
+/// Estructura de configuración leída de `cbzforge.toml`.
+///
+/// Los valores del archivo de configuración pueden ser sobrescritos por los
+/// argumentos de línea de comandos.
+#[derive(Debug, Deserialize, Default)]
+struct Config {
+    dpi: Option<u32>,
+    quality: Option<u8>,
+    workers: Option<usize>,
+    #[serde(alias = "keep-pdf")]
+    keep_pdf: Option<bool>,
+    invert: Option<bool>,
+    #[serde(alias = "invert-pages")]
+    invert_pages: Option<Vec<usize>>,
+    #[serde(alias = "invert-threshold")]
+    invert_threshold: Option<f32>,
+    grayscale: Option<bool>,
+    threshold: Option<u8>,
+    brightness: Option<f32>,
+    contrast: Option<f32>,
+    gamma: Option<f32>,
+    max_retries: Option<usize>,
+}
+
+/// Lee un archivo de configuración TOML (`cbzforge.toml`).
+///
+/// Devuelve `None` si el archivo no existe (no es error).
+fn load_config(path: &Path) -> Result<Option<Config>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let content = fs::read_to_string(path)
+        .with_context(|| format!("Leer configuración {}", path.display()))?;
+    let config: Config =
+        toml::from_str(&content).with_context(|| format!("Parsear {}", path.display()))?;
+    Ok(Some(config))
+}
+
+/// Verifica que un archivo tenga los magic bytes de PDF (`%PDF`).
+///
+/// Devuelve `Ok(())` si parece un PDF válido, o un `Err` con un mensaje
+/// claro si no lo es.
+fn validate_pdf_magic(path: &Path) -> Result<()> {
+    let data = match fs::read(path) {
+        Ok(d) => d,
+        Err(e) => return Err(anyhow::anyhow!("No se puede leer {}: {}", path.display(), e)),
+    };
+    if data.len() < 5 || !data.starts_with(b"%PDF") {
+        return Err(anyhow::anyhow!(
+            "{} no es un archivo PDF válido (faltan los magic bytes '%PDF')",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Parser, Debug)]
 #[command(author, version, about = "Convierte archivos PDF a CBZ")]
 struct Args {
@@ -383,24 +440,24 @@ struct Args {
     #[arg(index = 2)]
     output: Option<PathBuf>,
 
-    #[arg(long = "dpi", default_value = "200")]
-    dpi: u32,
+    #[arg(long = "dpi")]
+    dpi: Option<u32>,
 
-    #[arg(long = "quality", default_value = "10")]
-    quality: u8,
+    #[arg(long = "quality")]
+    quality: Option<u8>,
 
-    #[arg(long = "workers", default_value = "4")]
-    workers: usize,
+    #[arg(long = "workers")]
+    workers: Option<usize>,
 
     #[arg(long = "force")]
     force: bool,
 
     #[arg(long = "keep-pdf")]
-    keep_pdf: bool,
+    keep_pdf: Option<bool>,
 
     /// Invierte los colores de cada página (efecto negativo) antes de comprimir
     #[arg(long = "invert")]
-    invert: bool,
+    invert: Option<bool>,
 
     /// Páginas específicas a invertir (1-indexed, separadas por coma, ej: 1,3,5).
     /// Si se omite con --invert, se aplican a todas las páginas.
@@ -409,12 +466,12 @@ struct Args {
 
     /// Umbral de brillo (0.0-1.0): solo invierte si la luminancia promedio de la
     /// página supera este valor.
-    #[arg(long = "invert-threshold", default_value = "0.0")]
-    invert_threshold: f32,
+    #[arg(long = "invert-threshold")]
+    invert_threshold: Option<f32>,
 
     /// Convierte las páginas a escala de grises sin invertir los colores.
     #[arg(long = "grayscale")]
-    grayscale: bool,
+    grayscale: Option<bool>,
 
     /// Umbral de binarización blanco/negro (0-255). Los píxeles con luminancia
     /// >= umbral se vuelven blancos, el resto negros. Desactivado por defecto.
@@ -422,21 +479,30 @@ struct Args {
     threshold: Option<u8>,
 
     /// Ajuste de brillo en porcentaje (-100..=100, 0 = sin cambio).
-    #[arg(long = "brightness", default_value = "0")]
-    brightness: f32,
+    #[arg(long = "brightness")]
+    brightness: Option<f32>,
 
     /// Factor de contraste (1.0 = sin cambio; >1 aumenta el contraste).
-    #[arg(long = "contrast", default_value = "1.0")]
-    contrast: f32,
+    #[arg(long = "contrast")]
+    contrast: Option<f32>,
 
     /// Corrección gamma (1.0 = sin cambio; <1 aclara, >1 oscurece).
-    #[arg(long = "gamma", default_value = "1.0")]
-    gamma: f32,
+    #[arg(long = "gamma")]
+    gamma: Option<f32>,
 
     /// Archivo de configuración con sobrescritura de DPI por PDF
     /// (formato: `nombre.pdf=300`, una entrada por línea).
     #[arg(long = "dpi-config")]
     dpi_config: Option<PathBuf>,
+
+    /// Archivo de configuración TOML con opciones frecuentes
+    /// (dpi, quality, workers, keep-pdf, invert, etc.).
+    #[arg(long = "config", default_value = "cbzforge.toml")]
+    config: PathBuf,
+
+    /// Número máximo de reintentos para un PDF que falle por error transitorio.
+    #[arg(long = "max-retries")]
+    max_retries: Option<usize>,
 }
 
 fn find_pdfs(path: &Path) -> Vec<PathBuf> {
@@ -476,6 +542,7 @@ fn pdf_to_cbz(
     gamma: f32,
     dpi_override: Option<u32>,
     workers: usize,
+    max_retries: usize,
     progress: &MultiProgress,
 ) -> Result<bool> {
     let stem = pdf_path
@@ -497,51 +564,138 @@ fn pdf_to_cbz(
     let effective_dpi = dpi_override.unwrap_or(dpi);
 
     let invert_pages_set: HashSet<usize> = invert_pages.iter().copied().collect();
-    let images = render_pdf_to_images(
-        pdf_path,
-        effective_dpi,
-        quality,
-        invert,
-        &invert_pages_set,
-        invert_threshold,
-        grayscale,
-        threshold,
-        brightness,
-        contrast,
-        gamma,
-        workers > 1,
-        progress,
-    )
-    .with_context(|| format!("Renderizar {}", pdf_path.display()))?;
 
-    if images.is_empty() {
-        progress.suspend(|| {
-            eprintln!("⚠️  El PDF {} no generó imágenes.", pdf_path.display())
-        });
-        return Ok(false);
+    // Reintentar hasta max_retries veces en caso de error transitorio.
+    let mut last_error: Option<anyhow::Error> = None;
+    for attempt in 0..=max_retries {
+        let result = (|| -> Result<Vec<(String, Vec<u8>)>> {
+            render_pdf_to_images(
+                pdf_path,
+                effective_dpi,
+                quality,
+                invert,
+                &invert_pages_set,
+                invert_threshold,
+                grayscale,
+                threshold,
+                brightness,
+                contrast,
+                gamma,
+                workers > 1,
+                progress,
+            )
+        })();
+
+        match result {
+            Ok(images) => {
+                if images.is_empty() {
+                    progress.suspend(|| {
+                        eprintln!("⚠️  El PDF {} no generó imágenes.", pdf_path.display())
+                    });
+                    return Ok(false);
+                }
+
+                // Comprimir a CBZ (zip)
+                let zip_file = fs::File::create(&cbz_path)?;
+                let mut zip = zip::ZipWriter::new(zip_file);
+                let options =
+                    FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+                for (name, content) in images {
+                    zip.start_file(name, options)?;
+                    std::io::copy(&mut Cursor::new(content), &mut zip)?;
+                }
+                zip.finish()?;
+
+                if !keep_pdf {
+                    fs::remove_file(pdf_path)?;
+                }
+
+                progress.suspend(|| println!("📦 Comprimido: {}", cbz_name));
+                return Ok(true);
+            }
+            Err(e) => {
+                last_error = Some(e);
+                if attempt < max_retries {
+                    progress.suspend(|| {
+                        eprintln!(
+                            "⚠️  Intento {}/{} falló para {}, reintentando...",
+                            attempt + 1,
+                            max_retries + 1,
+                            pdf_path.display()
+                        )
+                    });
+                }
+            }
+        }
     }
 
-    // Comprimir a CBZ (zip)
-    let zip_file = fs::File::create(&cbz_path)?;
-    let mut zip = zip::ZipWriter::new(zip_file);
-    let options = FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-
-    for (name, content) in images {
-        zip.start_file(name, options)?;
-        std::io::copy(&mut Cursor::new(content), &mut zip)?;
-    }
-    zip.finish()?;
-
-    if !keep_pdf {
-        fs::remove_file(pdf_path)?;
-    }
-
-    progress.suspend(|| println!("📦 Comprimido: {}", cbz_name));
-    Ok(true)
+    Err(last_error.unwrap_or_else(|| {
+        anyhow::anyhow!("Error desconocido procesando {}", pdf_path.display())
+    }))
 }
 
 fn main() {
     let args = Args::parse();
+
+    // --- Cargar configuración desde cbzforge.toml ---
+    let config = load_config(&args.config).unwrap_or_else(|e| {
+        eprintln!("⚠️  No se pudo leer el archivo de configuración: {e}");
+        None
+    });
+
+    // Resolución de valores: CLI > config TOML > valor por defecto hardcodeado.
+    let dpi = args.dpi.or(config.as_ref().and_then(|c| c.dpi)).unwrap_or(200);
+    let quality = args
+        .quality
+        .or(config.as_ref().and_then(|c| c.quality))
+        .unwrap_or(90);
+    let workers = args
+        .workers
+        .or(config.as_ref().and_then(|c| c.workers))
+        .unwrap_or(4);
+    let keep_pdf = args
+        .keep_pdf
+        .or(config.as_ref().and_then(|c| c.keep_pdf))
+        .unwrap_or(false);
+    let invert = args
+        .invert
+        .or(config.as_ref().and_then(|c| c.invert))
+        .unwrap_or(false);
+    let invert_pages = if !args.invert_pages.is_empty() {
+        args.invert_pages.clone()
+    } else {
+        config
+            .as_ref()
+            .and_then(|c| c.invert_pages.clone())
+            .unwrap_or_default()
+    };
+    let invert_threshold = args
+        .invert_threshold
+        .or(config.as_ref().and_then(|c| c.invert_threshold))
+        .unwrap_or(0.0);
+    let grayscale = args
+        .grayscale
+        .or(config.as_ref().and_then(|c| c.grayscale))
+        .unwrap_or(false);
+    let threshold = args.threshold.or(config.as_ref().and_then(|c| c.threshold));
+    let brightness = args
+        .brightness
+        .or(config.as_ref().and_then(|c| c.brightness))
+        .unwrap_or(0.0);
+    let contrast = args
+        .contrast
+        .or(config.as_ref().and_then(|c| c.contrast))
+        .unwrap_or(1.0);
+    let gamma = args
+        .gamma
+        .or(config.as_ref().and_then(|c| c.gamma))
+        .unwrap_or(1.0);
+
+    let max_retries = args
+        .max_retries
+        .or(config.as_ref().and_then(|c| c.max_retries))
+        .unwrap_or(3);
 
     let input_path = args
         .input
@@ -550,7 +704,6 @@ fn main() {
         .output
         .unwrap_or_else(|| std::env::current_dir().unwrap());
 
-    // Crear directorio de salida si no existe
     if let Err(e) = fs::create_dir_all(&output_dir) {
         eprintln!("❌ No se pudo crear el directorio de salida: {}", e);
         std::process::exit(1);
@@ -566,7 +719,7 @@ fn main() {
 
     println!(
         "Procesando {} PDFs (dpi={}, quality={}, workers={})",
-        total, args.dpi, args.quality, args.workers
+        total, dpi, quality, workers
     );
 
     // barra de progreso global (PDFs completados).
@@ -579,7 +732,7 @@ fn main() {
             .progress_chars("#>-"),
     );
 
-    let invert_pages_set: HashSet<usize> = args.invert_pages.iter().copied().collect();
+    let invert_pages_set: HashSet<usize> = invert_pages.iter().copied().collect();
 
     // Leer configuración de DPI por archivo si se proporciona.
     let dpi_config = args
@@ -592,14 +745,24 @@ fn main() {
             None
         });
 
+    // Conservar las rutas para el procesamiento secuencial de resultados.
+    let pdf_paths: Vec<PathBuf> = pdfs.clone();
+
     rayon::ThreadPoolBuilder::new()
-        .num_threads(args.workers)
+        .num_threads(workers)
         .build()
         .unwrap()
         .install(|| {
-            let ok_count = pdfs
+            let results: Vec<Result<bool, String>> = pdfs
                 .into_par_iter()
-                .filter(|pdf| {
+                .map(|pdf| {
+                    // --- Validación temprana de magic bytes %PDF ---
+                    if let Err(e) = validate_pdf_magic(&pdf) {
+                        let msg = e.to_string();
+                        progress.suspend(|| eprintln!("❌ {}", msg));
+                        return Err(msg);
+                    }
+
                     let dpi_override = dpi_config
                         .as_ref()
                         .and_then(|map| {
@@ -607,26 +770,27 @@ fn main() {
                                 .and_then(|n| n.to_str())
                                 .and_then(|name| map.get(name).copied())
                         });
-                    let result = match pdf_to_cbz(
-                        pdf,
+                    match pdf_to_cbz(
+                        &pdf,
                         &output_dir,
-                        args.dpi,
-                        args.quality,
+                        dpi,
+                        quality,
                         args.force,
-                        args.keep_pdf,
-                        args.invert,
+                        keep_pdf,
+                        invert,
                         &invert_pages_set,
-                        args.invert_threshold,
-                        args.grayscale,
-                        args.threshold,
-                        args.brightness,
-                        args.contrast,
-                        args.gamma,
+                        invert_threshold,
+                        grayscale,
+                        threshold,
+                        brightness,
+                        contrast,
+                        gamma,
                         dpi_override,
-                        args.workers,
+                        workers,
+                        max_retries,
                         &progress,
                     ) {
-                        Ok(success) => success,
+                        Ok(success) => Ok(success),
                         Err(error) => {
                             progress.suspend(|| {
                                 eprintln!(
@@ -635,15 +799,47 @@ fn main() {
                                     error
                                 )
                             });
-                            false
+                            Err(error.to_string())
                         }
-                    };
-                    global_bar.inc(1);
-                    result
+                    }
                 })
-                .count();
+                .collect();
+
+            // Procesar resultados de forma secuencial para contar éxitos y
+            // colectar errores.
+            let mut ok_count = 0;
+            let mut errors: Vec<(PathBuf, String)> = Vec::new();
+            for (pdf, res) in pdf_paths.iter().zip(results.iter()) {
+                match res {
+                    Ok(true) => ok_count += 1,
+                    Ok(false) => {} // ya existe o sin imágenes, no es error
+                    Err(msg) => errors.push((pdf.clone(), msg.clone())),
+                }
+                global_bar.inc(1);
+            }
 
             global_bar.finish_and_clear();
             println!("✅ {} convertidos de {}", ok_count, total);
+
+            // --- Escribir reporte de errores (errores.log) ---
+            if !errors.is_empty() {
+                let log_path = output_dir.join("errores.log");
+                let mut log_content = String::new();
+                log_content.push_str("Reporte de errores de conversión CBZForge\n");
+                log_content.push_str("==========================================\n\n");
+                for (pdf_path, err_msg) in &errors {
+                    log_content.push_str(&format!("Archivo: {}\n", pdf_path.display()));
+                    log_content.push_str(&format!("Error:  {}\n\n", err_msg));
+                }
+                if let Err(e) = fs::write(&log_path, log_content) {
+                    eprintln!("⚠️  No se pudo escribir el reporte de errores: {}", e);
+                } else {
+                    println!(
+                        "📝 Se escribió el reporte de fallos en {} ({} errores)",
+                        log_path.display(),
+                        errors.len()
+                    );
+                }
+            }
         });
 }

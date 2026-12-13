@@ -13,6 +13,9 @@ Convierte archivos PDF a formato **CBZ** (ZIP con imágenes comprimidas), ideal 
 - ✅ **Inversión de colores (efecto negativo)** en las imágenes de salida
 - ✅ **Filtros de calidad de imagen**: escala de grises, binarización blanco/negro y ajuste de brillo/contraste/gamma
 - ✅ **Control de DPI por archivo** mediante archivo de configuración (`--dpi-config`)
+- ✅ **Configuración mediante archivo TOML** (`cbzforge.toml`) con valores por defecto sobrescribibles por CLI (`--config`)
+- ✅ **Validación temprana de entrada**: verifica los magic bytes `%PDF` antes de renderizar
+- ✅ **Manejo de errores por archivo sin detener el lote**: reintentos automáticos (`--max-retries`) y reporte final de fallos (`errores.log`)
 - ✅ Barra de progreso y registro detallado de actividades (logging)
 
 ## Requisitos
@@ -159,6 +162,10 @@ Se aplican los filtros en este orden sobre cada página renderizada:
 | `--contrast`      | `1.0`       | Factor de contraste (1.0 = sin cambio)                |
 | `--gamma`         | `1.0`       | Corrección gamma (1.0 = sin cambio)                   |
 | `--dpi-config`    | —           | Archivo con sobrescritura de DPI por PDF (`nombre.pdf=300`)|
+| `--config`        | `cbzforge.toml` | Archivo de configuración TOML con opciones frecuentes (dpi, quality, workers, keep-pdf, invert, etc.) |
+| `--max-retries`   | `3`         | Número máximo de reintentos para PDFs que fallen por error transitorio |
+| `--invert-pages`  | —           | Páginas específicas a invertir (1-indexed, separadas por coma, ej: `1,3,5`) |
+| `--invert-threshold`| `0.0`     | Umbral de brillo (0.0–1.0): solo invierte si la luminancia promedio supera este valor |
 
 ## Licencia
 
