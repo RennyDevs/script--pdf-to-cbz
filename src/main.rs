@@ -135,7 +135,13 @@ fn render_pdf_to_images(
             .unwrap()
             .progress_chars("#>-"),
     );
-    page_bar.set_message(pdf_path.file_name().unwrap_or_default().to_string_lossy().to_string());
+    page_bar.set_message(
+        pdf_path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string(),
+    );
 
     let interpreter_settings = InterpreterSettings::default();
     let render_settings = RenderSettings::default();
@@ -264,7 +270,8 @@ fn invert_colors_preserving_range(rgb: &[u8], width: u32, height: u32) -> Vec<u8
 /// invertir los colores. Cada canal R, G, B se establece al mismo valor gris.
 fn to_grayscale(rgb: &mut [u8]) {
     for pixel in rgb.chunks_exact_mut(3) {
-        let gray = (0.299 * pixel[0] as f32 + 0.587 * pixel[1] as f32 + 0.114 * pixel[2] as f32) as u8;
+        let gray =
+            (0.299 * pixel[0] as f32 + 0.587 * pixel[1] as f32 + 0.114 * pixel[2] as f32) as u8;
         pixel[0] = gray;
         pixel[1] = gray;
         pixel[2] = gray;
@@ -299,7 +306,8 @@ fn adjust_brightness_contrast_gamma(rgb: &mut [u8], brightness: f32, contrast: f
 /// luminancia es mayor o igual al umbral, o negro (0) en caso contrario.
 fn binarize(rgb: &mut [u8], threshold: u8) {
     for pixel in rgb.chunks_exact_mut(3) {
-        let gray = (0.299 * pixel[0] as f32 + 0.587 * pixel[1] as f32 + 0.114 * pixel[2] as f32) as u8;
+        let gray =
+            (0.299 * pixel[0] as f32 + 0.587 * pixel[1] as f32 + 0.114 * pixel[2] as f32) as u8;
         let v = if gray >= threshold { 255 } else { 0 };
         pixel[0] = v;
         pixel[1] = v;
@@ -417,7 +425,13 @@ fn load_config(path: &Path) -> Result<Option<Config>> {
 fn validate_pdf_magic(path: &Path) -> Result<()> {
     let data = match fs::read(path) {
         Ok(d) => d,
-        Err(e) => return Err(anyhow::anyhow!("No se puede leer {}: {}", path.display(), e)),
+        Err(e) => {
+            return Err(anyhow::anyhow!(
+                "No se puede leer {}: {}",
+                path.display(),
+                e
+            ))
+        }
     };
     if data.len() < 5 || !data.starts_with(b"%PDF") {
         return Err(anyhow::anyhow!(
@@ -427,6 +441,8 @@ fn validate_pdf_magic(path: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+use clap::ArgAction;
 
 #[derive(Parser, Debug)]
 #[command(author, version, about = "Convierte archivos PDF a CBZ")]
@@ -449,15 +465,17 @@ struct Args {
     #[arg(long = "workers")]
     workers: Option<usize>,
 
-    #[arg(long = "force")]
+    /// Sobrescribir CBZ de salida si ya existe.
+    #[arg(long = "force", action = ArgAction::SetTrue)]
     force: bool,
 
-    #[arg(long = "keep-pdf")]
-    keep_pdf: Option<bool>,
+    /// Conservar el PDF original después de crear el CBZ.
+    #[arg(long = "keep-pdf", action = ArgAction::SetTrue)]
+    keep_pdf: bool,
 
     /// Invierte los colores de cada página (efecto negativo) antes de comprimir
-    #[arg(long = "invert")]
-    invert: Option<bool>,
+    #[arg(long = "invert", action = ArgAction::SetTrue)]
+    invert: bool,
 
     /// Páginas específicas a invertir (1-indexed, separadas por coma, ej: 1,3,5).
     /// Si se omite con --invert, se aplican a todas las páginas.
@@ -470,8 +488,8 @@ struct Args {
     invert_threshold: Option<f32>,
 
     /// Convierte las páginas a escala de grises sin invertir los colores.
-    #[arg(long = "grayscale")]
-    grayscale: Option<bool>,
+    #[arg(long = "grayscale", action = ArgAction::SetTrue)]
+    grayscale: bool,
 
     /// Umbral de binarización blanco/negro (0-255). Los píxeles con luminancia
     /// >= umbral se vuelven blancos, el resto negros. Desactivado por defecto.
@@ -554,9 +572,8 @@ fn pdf_to_cbz(
     let cbz_path = output_dir.join(&cbz_name);
 
     if cbz_path.exists() && !force {
-        progress.suspend(|| {
-            eprintln!("⚠️  {} ya existe. Usa --force para sobrescribir.", cbz_name)
-        });
+        progress
+            .suspend(|| eprintln!("⚠️  {} ya existe. Usa --force para sobrescribir.", cbz_name));
         return Ok(false);
     }
 
@@ -630,9 +647,8 @@ fn pdf_to_cbz(
         }
     }
 
-    Err(last_error.unwrap_or_else(|| {
-        anyhow::anyhow!("Error desconocido procesando {}", pdf_path.display())
-    }))
+    Err(last_error
+        .unwrap_or_else(|| anyhow::anyhow!("Error desconocido procesando {}", pdf_path.display())))
 }
 
 fn main() {
@@ -645,7 +661,10 @@ fn main() {
     });
 
     // Resolución de valores: CLI > config TOML > valor por defecto hardcodeado.
-    let dpi = args.dpi.or(config.as_ref().and_then(|c| c.dpi)).unwrap_or(200);
+    let dpi = args
+        .dpi
+        .or(config.as_ref().and_then(|c| c.dpi))
+        .unwrap_or(200);
     let quality = args
         .quality
         .or(config.as_ref().and_then(|c| c.quality))
@@ -654,14 +673,8 @@ fn main() {
         .workers
         .or(config.as_ref().and_then(|c| c.workers))
         .unwrap_or(4);
-    let keep_pdf = args
-        .keep_pdf
-        .or(config.as_ref().and_then(|c| c.keep_pdf))
-        .unwrap_or(false);
-    let invert = args
-        .invert
-        .or(config.as_ref().and_then(|c| c.invert))
-        .unwrap_or(false);
+    let keep_pdf = args.keep_pdf || config.as_ref().and_then(|c| c.keep_pdf).unwrap_or(false);
+    let invert = args.invert || config.as_ref().and_then(|c| c.invert).unwrap_or(false);
     let invert_pages = if !args.invert_pages.is_empty() {
         args.invert_pages.clone()
     } else {
@@ -674,10 +687,7 @@ fn main() {
         .invert_threshold
         .or(config.as_ref().and_then(|c| c.invert_threshold))
         .unwrap_or(0.0);
-    let grayscale = args
-        .grayscale
-        .or(config.as_ref().and_then(|c| c.grayscale))
-        .unwrap_or(false);
+    let grayscale = args.grayscale || config.as_ref().and_then(|c| c.grayscale).unwrap_or(false);
     let threshold = args.threshold.or(config.as_ref().and_then(|c| c.threshold));
     let brightness = args
         .brightness
@@ -763,13 +773,11 @@ fn main() {
                         return Err(msg);
                     }
 
-                    let dpi_override = dpi_config
-                        .as_ref()
-                        .and_then(|map| {
-                            pdf.file_name()
-                                .and_then(|n| n.to_str())
-                                .and_then(|name| map.get(name).copied())
-                        });
+                    let dpi_override = dpi_config.as_ref().and_then(|map| {
+                        pdf.file_name()
+                            .and_then(|n| n.to_str())
+                            .and_then(|name| map.get(name).copied())
+                    });
                     match pdf_to_cbz(
                         &pdf,
                         &output_dir,
@@ -793,11 +801,7 @@ fn main() {
                         Ok(success) => Ok(success),
                         Err(error) => {
                             progress.suspend(|| {
-                                eprintln!(
-                                    "❌ Error procesando {}: {:#}",
-                                    pdf.display(),
-                                    error
-                                )
+                                eprintln!("❌ Error procesando {}: {:#}", pdf.display(), error)
                             });
                             Err(error.to_string())
                         }
