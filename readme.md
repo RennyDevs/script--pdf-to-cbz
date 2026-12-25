@@ -7,7 +7,8 @@ Convierte archivos PDF a formato **CBZ** (ZIP con imágenes comprimidas), ideal 
 - ✅ Conversión por lotes de todos los PDFs en un directorio
 - ✅ Procesamiento paralelo (multithreading) configurable
 - ✅ Compresión automática a formato CBZ
-- ✅ Eliminación opcional del PDF original tras la conversión
+- ✅ **Conservación del PDF original por defecto**: los PDFs nunca se eliminan salvo permiso explícito (`--delete-pdf`), y solo después de publicar el CBZ final
+- ✅ Escritura atómica del CBZ (archivo temporal + rename): un fallo no deja CBZ parciales ni trunca el destino
 - ✅ Sobrescritura forzada de archivos existentes
 - ✅ Soporte para PDFs protegidos (se omiten automáticamente)
 - ✅ **Inversión de colores (efecto negativo)** en las imágenes de salida
@@ -81,11 +82,16 @@ cargo run --release -- --dpi 300 --quality 95
 cargo run --release -- --workers 8
 ```
 
-**No eliminar los PDF originales**:
+**Eliminar los PDF originales tras convertir** (por defecto se conservan):
 
 ```bash
-cargo run --release -- --keep-pdf
+cargo run --release -- --delete-pdf
 ```
+
+> **Breaking change (v0.2 en desarrollo):** Previously the PDF was deleted by
+default unless `--keep-pdf` was given. Now the PDF is always kept unless
+`--delete-pdf` is explicitly requested. `--keep-pdf` is still accepted but is
+a no-op (deprecated).
 
 **Sobrescribir CBZs existentes sin preguntar**:
 
@@ -132,7 +138,7 @@ cargo run --release -- --dpi-config dpi.config
 **Combinar varias opciones**:
 
 ```bash
-cargo run --release -- comics cbzs --dpi 300 --quality 92 --workers 6 --force --keep-pdf --invert --grayscale
+cargo run --release -- comics cbzs --dpi 300 --quality 92 --workers 6 --force --invert --grayscale
 ```
 
 ## Calidad de imagen
@@ -154,7 +160,8 @@ Se aplican los filtros en este orden sobre cada página renderizada:
 | `--quality`       | `90`        | Calidad de compresión JPEG (1–100)                   |
 | `--workers`       | `4`         | Número de workers en paralelo                        |
 | `--force`         | —           | Sobrescribe CBZs existentes sin preguntar            |
-| `--keep-pdf`      | —           | Conserva el PDF original después de convertir        |
+| `--keep-pdf`      | —           | (Obsoleto, no-op) Los PDFs ya se conservan por defecto |
+| `--delete-pdf`    | —           | Elimina el PDF original tras publicar el CBZ (permiso explícito) |
 | `--invert`        | —           | Invierte los colores de cada página (efecto negativo)|
 | `--grayscale`     | —           | Convierte las páginas a escala de grises sin inversión |
 | `--threshold`     | —           | Umbral binarización blanco/negro (0–255)              |
@@ -164,6 +171,23 @@ Se aplican los filtros en este orden sobre cada página renderizada:
 | `--dpi-config`    | —           | Archivo con sobrescritura de DPI por PDF (`nombre.pdf=300`)|
 | `--config`        | `cbzforge.toml` | Archivo de configuración TOML con opciones frecuentes (dpi, quality, workers, keep-pdf, invert, etc.) |
 | `--max-retries`   | `3`         | Número máximo de reintentos para PDFs que fallen por error transitorio |
+
+## Comportamiento de los datos
+
+- Los PDFs **se conservan siempre** salvo `--delete-pdf` (CLI) o
+  `delete-pdf = true` en `cbzforge.toml`. La eliminación ocurre únicamente
+  después de que el CBZ final se ha publicado.
+- El CBZ se escribe en un archivo temporal único en el directorio de salida y
+  se renombra al destino final; un fallo de escritura no deja un CBZ parcial ni
+  afecta al archivo anterior.
+- Antes de procesar se validan los valores efectivos (dpi > 0, quality 1–100,
+  workers > 0, brillo −100..100, contraste y gamma positivos, umbral de
+  inversión 0.0–1.0, páginas de inversión ≥ 1) y se detectan colisiones de
+  nombres de CBZ (incluidas las que solo se aprecian ignorando mayúsculas).
+- Los errores de recorrido de directorios (permisos, rutas inaccesibles) se
+  informan en stderr en lugar de descartarse.
+- El proceso termina con código de salida distinto de cero si hubo errores de
+  conversión o de recorrido.
 | `--invert-pages`  | —           | Páginas específicas a invertir (1-indexed, separadas por coma, ej: `1,3,5`) |
 | `--invert-threshold`| `0.0`     | Umbral de brillo (0.0–1.0): solo invierte si la luminancia promedio supera este valor |
 

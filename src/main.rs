@@ -17,6 +17,7 @@ use std::error::Error;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use walkdir::WalkDir;
 use zip::write::FileOptions;
 
@@ -354,7 +355,7 @@ fn encryption_reason(error: DecryptionError) -> &'static str {
 ///
 /// Formato: una entrada por línea, `nombre.pdf=300`. Las líneas en blanco y
 /// las que comienzan con `#` se ignoran. La clave es el nombre del archivo
-/// (con extensión).
+/// (con extensión). Un DPI de 0 se considera inválido.
 fn parse_dpi_config(path: &Path) -> Result<HashMap<String, u32>> {
     let mut map = HashMap::new();
     if !path.exists() {
@@ -375,6 +376,9 @@ fn parse_dpi_config(path: &Path) -> Result<HashMap<String, u32>> {
             .trim()
             .parse()
             .with_context(|| format!("DPI inválido en '{line}'"))?;
+        if dpi == 0 {
+            anyhow::bail!("DPI debe ser mayor que 0 en '{line}'");
+        }
         map.insert(name.to_string(), dpi);
     }
     Ok(map)
@@ -391,6 +395,8 @@ struct Config {
     workers: Option<usize>,
     #[serde(alias = "keep-pdf")]
     keep_pdf: Option<bool>,
+    #[serde(alias = "delete-pdf")]
+    delete_pdf: Option<bool>,
     invert: Option<bool>,
     #[serde(alias = "invert-pages")]
     invert_pages: Option<Vec<usize>>,
@@ -419,6 +425,10 @@ fn load_config(path: &Path) -> Result<Option<Config>> {
 }
 
 /// Verifica que un archivo tenga los magic bytes de PDF (`%PDF`).
+///
+/// Es solo una validación temprana de entrada: NO constituye una validación
+/// completa del formato PDF (la estructura se comprueba al abrir el archivo
+/// con Hayro).
 ///
 /// Devuelve `Ok(())` si parece un PDF válido, o un `Err` con un mensaje
 /// claro si no lo es.
@@ -469,9 +479,15 @@ struct Args {
     #[arg(long = "force", action = ArgAction::SetTrue)]
     force: bool,
 
-    /// Conservar el PDF original después de crear el CBZ.
+    /// (Obsoleto, se ignora) Los PDFs se conservan por defecto; usa
+    /// --delete-pdf para eliminar el original de forma explícita.
     #[arg(long = "keep-pdf", action = ArgAction::SetTrue)]
     keep_pdf: bool,
+
+    /// Eliminar el PDF original después de crear el CBZ. Por defecto los
+    /// PDFs se conservan; esta opción es el permiso explícito para borrarlos.
+    #[arg(long = "delete-pdf", action = ArgAction::SetTrue)]
+    delete_pdf: bool,
 
     /// Invierte los colores de cada página (efecto negativo) antes de comprimir
     #[arg(long = "invert", action = ArgAction::SetTrue)]
@@ -523,24 +539,223 @@ struct Args {
     max_retries: Option<usize>,
 }
 
-fn find_pdfs(path: &Path) -> Vec<PathBuf> {
+/// Enumera los PDFs de forma determinista (orden estable por ruta).
+///
+/// Acepta la extensión `.pdf` sin distinguir mayúsculas/minúsculas. Los
+/// errores de recorrido (permisos, rutas inaccesibles) NO se descartan en
+/// silencio: se devuelven como una lista de diagnósticos junto con los PDFs
+/// encontrados.
+fn find_pdfs(path: &Path) -> Result<(Vec<PathBuf>, Vec<String>)> {
     let mut pdfs: Vec<PathBuf> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
 
-    if path.is_file() {
-        if path.extension().map_or(false, |ext| ext == "pdf") {
+    let metadata = fs::metadata(path)
+        .map_err(|e| anyhow::anyhow!("Entrada no accesible {}: {}", path.display(), e))?;
+
+    if metadata.is_file() {
+        if path
+            .extension()
+            .map_or(false, |ext| ext.eq_ignore_ascii_case("pdf"))
+        {
             pdfs.push(path.to_path_buf());
+        } else {
+            return Err(anyhow::anyhow!(
+                "El archivo de entrada {} no tiene extensión .pdf",
+                path.display()
+            ));
         }
-    } else if path.is_dir() {
-        for entry in WalkDir::new(path).into_iter().filter_map(|e| e.ok()) {
-            let p = entry.path();
-            if p.is_file() && p.extension().map_or(false, |ext| ext == "pdf") {
-                pdfs.push(p.to_path_buf());
+    } else if metadata.is_dir() {
+        for entry in WalkDir::new(path).into_iter() {
+            match entry {
+                Ok(entry) => {
+                    // Comprobar explícitamente el tipo de entrada en vez de
+                    // asumir que todo lo recorrible es un archivo.
+                    if !entry.file_type().is_file() {
+                        continue;
+                    }
+                    let p = entry.path();
+                    if p.extension()
+                        .map_or(false, |ext| ext.eq_ignore_ascii_case("pdf"))
+                    {
+                        pdfs.push(p.to_path_buf());
+                    }
+                }
+                // El Display de walkdir::Error ya incluye la ruta afectada.
+                Err(e) => errors.push(format!("Error de recorrido: {e}")),
             }
         }
+    } else {
+        return Err(anyhow::anyhow!(
+            "La entrada {} no es un archivo ni un directorio",
+            path.display()
+        ));
     }
 
     pdfs.sort();
-    pdfs
+    Ok((pdfs, errors))
+}
+
+/// Detecta colisiones de nombres de salida ANTES de procesar: dos PDFs que
+/// generarían el mismo archivo CBZ, incluyendo colisiones que solo se
+/// aprecian ignorando mayúsculas/minúsculas (sistemas de archivos que no
+/// distinguen el caso). Aborta el lote con un diagnóstico que enumera las
+/// entradas en conflicto.
+fn detect_output_collisions(pdfs: &[PathBuf]) -> Result<()> {
+    let mut groups: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    for pdf in pdfs {
+        let stem = pdf
+            .file_stem()
+            .context("Obtener nombre del archivo")?
+            .to_string_lossy()
+            .to_lowercase();
+        groups.entry(stem).or_default().push(pdf.clone());
+    }
+
+    let mut conflicts: Vec<&Vec<PathBuf>> = groups
+        .values()
+        .filter(|group| group.len() > 1)
+        .collect();
+    if conflicts.is_empty() {
+        return Ok(());
+    }
+    // Orden determinista del diagnóstico.
+    conflicts.sort_by_key(|group| group.first().map(|p| p.display().to_string()));
+
+    let mut msg = String::from(
+        "Colisiones de nombres de salida detectadas (varios PDFs producirían el mismo CBZ):",
+    );
+    for group in conflicts {
+        msg.push_str("\n  Mismo CBZ de salida para:\n");
+        for p in group {
+            msg.push_str(&format!("    - {}\n", p.display()));
+        }
+    }
+    Err(anyhow::anyhow!(msg))
+}
+
+/// Valida los valores efectivos de configuración (CLI > TOML > defaults)
+/// antes de crear directorios o procesar archivos. Un valor inválido produce
+/// un error claro y debe terminar el programa con código de salida no cero;
+/// nunca se sustituye silenciosamente por un valor por defecto.
+fn validate_settings(
+    dpi: u32,
+    quality: u8,
+    workers: usize,
+    brightness: f32,
+    contrast: f32,
+    gamma: f32,
+    invert_threshold: f32,
+    invert_pages: &[usize],
+) -> Result<()> {
+    if dpi == 0 {
+        return Err(anyhow::anyhow!("--dpi debe ser mayor que 0"));
+    }
+    if quality == 0 || quality > 100 {
+        return Err(anyhow::anyhow!(
+            "--quality debe estar entre 1 y 100 (valor efectivo: {quality})"
+        ));
+    }
+    if workers == 0 {
+        return Err(anyhow::anyhow!("--workers debe ser mayor que 0"));
+    }
+    if !brightness.is_finite() || !(-100.0..=100.0).contains(&brightness) {
+        return Err(anyhow::anyhow!(
+            "--brightness debe estar entre -100 y 100 (valor efectivo: {brightness})"
+        ));
+    }
+    if !contrast.is_finite() || contrast <= 0.0 {
+        return Err(anyhow::anyhow!(
+            "--contrast debe ser positivo (valor efectivo: {contrast})"
+        ));
+    }
+    if !gamma.is_finite() || gamma <= 0.0 {
+        return Err(anyhow::anyhow!("--gamma debe ser positivo (valor efectivo: {gamma})"));
+    }
+    if !invert_threshold.is_finite() || !(0.0..=1.0).contains(&invert_threshold) {
+        return Err(anyhow::anyhow!(
+            "--invert-threshold debe estar entre 0.0 y 1.0 (valor efectivo: {invert_threshold})"
+        ));
+    }
+    if let Some(page) = invert_pages.iter().find(|p| **p == 0) {
+        return Err(anyhow::anyhow!(
+            "--invert-pages usa numeración 1-indexed; el valor {page} no es válido"
+        ));
+    }
+    // `threshold` es u8, por lo que su rango (0-255) ya está garantizado por
+    // el tipo; no hay rango adicional que validar.
+    Ok(())
+}
+
+/// Contador para nombres temporales únicos por trabajo, de modo que varias
+/// conversiones concurrentes no colisionen entre sí.
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Genera la ruta de un archivo temporal único en el mismo directorio del
+/// CBZ final.
+fn temp_cbz_path(output_dir: &Path, stem: &str) -> PathBuf {
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    output_dir.join(format!(".{}.cbz.{}.{}.tmp", stem, std::process::id(), seq))
+}
+
+/// Escribe el CBZ de forma atómica:
+///
+/// 1. Escribe todas las entradas en un archivo temporal único y finaliza el
+///    ZIP correctamente.
+/// 2. Solo si la escritura terminó sin error, renombra el temporal al nombre
+///    final (retirando antes el destino si existe, caso `--force`).
+/// 3. Si algo falla, elimina el temporal sin ocultar el error original; el
+///    nombre final nunca queda truncado ni parcial.
+fn write_cbz_atomic(
+    temp_path: &Path,
+    final_path: &Path,
+    images: &[(String, Vec<u8>)],
+) -> Result<()> {
+    let write = (|| -> Result<()> {
+        let file = fs::File::create(temp_path)
+            .with_context(|| format!("Crear temporal {}", temp_path.display()))?;
+        let mut zip = zip::ZipWriter::new(file);
+        let options =
+            FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for (name, content) in images {
+            zip.start_file(name.clone(), options)?;
+            std::io::copy(&mut Cursor::new(content), &mut zip)?;
+        }
+        // `finish` cierra el archivo y verifica que la escritura terminó bien.
+        zip.finish()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write {
+        // Limpieza del temporal; los fallos de limpieza se informan pero no
+        // sustituyen al error original.
+        if let Err(cleanup) = fs::remove_file(temp_path) {
+            if cleanup.kind() != std::io::ErrorKind::NotFound {
+                eprintln!(
+                    "⚠️  No se pudo eliminar el temporal {}: {}",
+                    temp_path.display(),
+                    cleanup
+                );
+            }
+        }
+        return Err(e);
+    }
+
+    let publish = (|| -> Result<()> {
+        if final_path.exists() {
+            // Solo se llega aquí con --force (la existencia sin --force ya se
+            // rechazó antes). El retiro ocurre tras una escritura completa.
+            fs::remove_file(final_path)
+                .with_context(|| format!("Retirar {}", final_path.display()))?
+        }
+        fs::rename(temp_path, final_path)
+            .with_context(|| format!("Publicar {}", final_path.display()))?;
+        Ok(())
+    })();
+
+    if publish.is_err() {
+        let _ = fs::remove_file(temp_path);
+    }
+    publish
 }
 
 fn pdf_to_cbz(
@@ -549,7 +764,7 @@ fn pdf_to_cbz(
     dpi: u32,
     quality: u8,
     force: bool,
-    keep_pdf: bool,
+    delete_pdf: bool,
     invert: bool,
     invert_pages: &HashSet<usize>,
     invert_threshold: f32,
@@ -612,20 +827,15 @@ fn pdf_to_cbz(
                     return Ok(false);
                 }
 
-                // Comprimir a CBZ (zip)
-                let zip_file = fs::File::create(&cbz_path)?;
-                let mut zip = zip::ZipWriter::new(zip_file);
-                let options =
-                    FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+                // Escritura atómica del CBZ: temporal único + rename.
+                let temp_path = temp_cbz_path(output_dir, &stem);
+                write_cbz_atomic(&temp_path, &cbz_path, &images)?;
 
-                for (name, content) in images {
-                    zip.start_file(name, options)?;
-                    std::io::copy(&mut Cursor::new(content), &mut zip)?;
-                }
-                zip.finish()?;
-
-                if !keep_pdf {
-                    fs::remove_file(pdf_path)?;
+                // El PDF original se elimina únicamente después de publicar el
+                // CBZ final y solo si la política de borrado lo autoriza.
+                if delete_pdf {
+                    fs::remove_file(pdf_path)
+                        .with_context(|| format!("Eliminar {}", pdf_path.display()))?;
                 }
 
                 progress.suspend(|| println!("📦 Comprimido: {}", cbz_name));
@@ -674,6 +884,16 @@ fn main() {
         .or(config.as_ref().and_then(|c| c.workers))
         .unwrap_or(4);
     let keep_pdf = args.keep_pdf || config.as_ref().and_then(|c| c.keep_pdf).unwrap_or(false);
+    let delete_pdf = args.delete_pdf || config.as_ref().and_then(|c| c.delete_pdf).unwrap_or(false);
+
+    // Política destructiva: los PDFs se conservan por defecto; la eliminación
+    // requiere permiso explícito (--delete-pdf). keep-pdf es obsoleto (no-op),
+    // pero combinarlo con delete-pdf es una contradicción que debe fallar.
+    if keep_pdf && delete_pdf {
+        eprintln!("❌ Configuración contradictoria: keep-pdf y delete-pdf no pueden combinarse.");
+        std::process::exit(1);
+    }
+
     let invert = args.invert || config.as_ref().and_then(|c| c.invert).unwrap_or(false);
     let invert_pages = if !args.invert_pages.is_empty() {
         args.invert_pages.clone()
@@ -707,6 +927,23 @@ fn main() {
         .or(config.as_ref().and_then(|c| c.max_retries))
         .unwrap_or(3);
 
+    // validar todos los valores efectivos (CLI > TOML > defaults) antes
+    // de crear directorios o procesar archivos. Un valor inválido termina con
+    // código de salida no cero y un mensaje claro.
+    if let Err(e) = validate_settings(
+        dpi,
+        quality,
+        workers,
+        brightness,
+        contrast,
+        gamma,
+        invert_threshold,
+        &invert_pages,
+    ) {
+        eprintln!("❌ Configuración inválida: {e}");
+        std::process::exit(1);
+    }
+
     let input_path = args
         .input
         .unwrap_or_else(|| std::env::current_dir().unwrap());
@@ -719,12 +956,31 @@ fn main() {
         std::process::exit(1);
     }
 
-    let pdfs = find_pdfs(&input_path);
+    // errores de recorrido y lectura explícitos, extensión .pdf sin
+    // distinguir mayúsculas/minúsculas y orden determinista.
+    let (pdfs, walk_errors) = match find_pdfs(&input_path) {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!("❌ {e}");
+            std::process::exit(1);
+        }
+    };
+
+    for err in &walk_errors {
+        eprintln!("⚠️  {err}");
+    }
+
     let total = pdfs.len();
 
     if pdfs.is_empty() {
         println!("No se encontraron archivos PDF para procesar.");
         return;
+    }
+
+    // detectar colisiones de nombres de salida antes de procesar nada.
+    if let Err(e) = detect_output_collisions(&pdfs) {
+        eprintln!("❌ {e}");
+        std::process::exit(1);
     }
 
     println!(
@@ -758,7 +1014,7 @@ fn main() {
     // Conservar las rutas para el procesamiento secuencial de resultados.
     let pdf_paths: Vec<PathBuf> = pdfs.clone();
 
-    rayon::ThreadPoolBuilder::new()
+    let success = rayon::ThreadPoolBuilder::new()
         .num_threads(workers)
         .build()
         .unwrap()
@@ -784,7 +1040,7 @@ fn main() {
                         dpi,
                         quality,
                         args.force,
-                        keep_pdf,
+                        delete_pdf,
                         invert,
                         &invert_pages_set,
                         invert_threshold,
@@ -824,6 +1080,12 @@ fn main() {
 
             global_bar.finish_and_clear();
             println!("✅ {} convertidos de {}", ok_count, total);
+            if !walk_errors.is_empty() {
+                println!(
+                    "⚠️  {} errores de recorrido de directorios (ver avisos en stderr)",
+                    walk_errors.len()
+                );
+            }
 
             // --- Escribir reporte de errores (errores.log) ---
             if !errors.is_empty() {
@@ -845,5 +1107,116 @@ fn main() {
                     );
                 }
             }
+
+            // Código de salida no cero si el lote tuvo errores de conversión
+            // o de recorrido.
+            !errors.is_empty() || !walk_errors.is_empty()
         });
+
+    if !success {
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collisions_detected_when_same_stem() {
+        let pdfs = vec![
+            PathBuf::from("/a/libro.pdf"),
+            PathBuf::from("/b/sub/libro.pdf"),
+        ];
+        assert!(detect_output_collisions(&pdfs).is_err());
+    }
+
+    #[test]
+    fn collisions_detected_ignoring_case() {
+        // En sistemas de archivos que no distinguen mayúsculas, libro.pdf y
+        // LIBRO.pdf producirían el mismo CBZ.
+        let pdfs = vec![PathBuf::from("/a/libro.pdf"), PathBuf::from("/b/LIBRO.pdf")];
+        assert!(detect_output_collisions(&pdfs).is_err());
+    }
+
+    #[test]
+    fn no_collisions_with_distinct_names() {
+        let pdfs = vec![
+            PathBuf::from("/a/libro1.pdf"),
+            PathBuf::from("/b/libro2.PDF"),
+        ];
+        assert!(detect_output_collisions(&pdfs).is_ok());
+    }
+
+    fn valid_settings() -> (u32, u8, usize, f32, f32, f32, f32, Vec<usize>) {
+        (200, 90, 4, 0.0, 1.0, 1.0, 0.0, vec![])
+    }
+
+    #[test]
+    fn defaults_pass_validation() {
+        let (dpi, q, w, b, c, g, t, p) = valid_settings();
+        assert!(validate_settings(dpi, q, w, b, c, g, t, &p).is_ok());
+    }
+
+    #[test]
+    fn zero_dpi_rejected() {
+        let (mut dpi, q, w, b, c, g, t, p) = valid_settings();
+        dpi = 0;
+        assert!(validate_settings(dpi, q, w, b, c, g, t, &p).is_err());
+    }
+
+    #[test]
+    fn quality_out_of_range_rejected() {
+        for bad in [0u8, 101, 255] {
+            let (dpi, _, w, b, c, g, t, p) = valid_settings();
+            assert!(validate_settings(dpi, bad, w, b, c, g, t, &p).is_err(), "quality={bad}");
+        }
+        let (dpi, _, w, b, c, g, t, p) = valid_settings();
+        assert!(validate_settings(dpi, 1, w, b, c, g, t, &p).is_ok());
+        assert!(validate_settings(dpi, 100, w, b, c, g, t, &p).is_ok());
+    }
+
+    #[test]
+    fn zero_workers_rejected() {
+        let (dpi, q, _, b, c, g, t, p) = valid_settings();
+        assert!(validate_settings(dpi, q, 0, b, c, g, t, &p).is_err());
+    }
+
+    #[test]
+    fn brightness_bounds_rejected() {
+        let (dpi, q, w, _, c, g, t, p) = valid_settings();
+        assert!(validate_settings(dpi, q, w, -100.0, c, g, t, &p).is_ok());
+        assert!(validate_settings(dpi, q, w, 100.0, c, g, t, &p).is_ok());
+        assert!(validate_settings(dpi, q, w, -100.1, c, g, t, &p).is_err());
+        assert!(validate_settings(dpi, q, w, 100.1, c, g, t, &p).is_err());
+        assert!(validate_settings(dpi, q, w, f32::NAN, c, g, t, &p).is_err());
+    }
+
+    #[test]
+    fn contrast_and_gamma_must_be_positive() {
+        let (dpi, q, w, b, _, g, t, p) = valid_settings();
+        assert!(validate_settings(dpi, q, w, b, 0.0, g, t, &p).is_err());
+        assert!(validate_settings(dpi, q, w, b, -1.0, g, t, &p).is_err());
+        assert!(validate_settings(dpi, q, w, b, f32::NAN, g, t, &p).is_err());
+        assert!(validate_settings(dpi, q, w, b, 1.0, 0.0, t, &p).is_err());
+        assert!(validate_settings(dpi, q, w, b, 1.0, -0.5, t, &p).is_err());
+        assert!(validate_settings(dpi, q, w, b, 1.0, f32::NAN, t, &p).is_err());
+    }
+
+    #[test]
+    fn invert_threshold_bounds_rejected() {
+        let (dpi, q, w, b, c, g, _, p) = valid_settings();
+        assert!(validate_settings(dpi, q, w, b, c, g, 0.0, &p).is_ok());
+        assert!(validate_settings(dpi, q, w, b, c, g, 1.0, &p).is_ok());
+        assert!(validate_settings(dpi, q, w, b, c, g, -0.1, &p).is_err());
+        assert!(validate_settings(dpi, q, w, b, c, g, 1.1, &p).is_err());
+        assert!(validate_settings(dpi, q, w, b, c, g, f32::NAN, &p).is_err());
+    }
+
+    #[test]
+    fn invert_pages_are_one_indexed() {
+        let (dpi, q, w, b, c, g, t, _) = valid_settings();
+        assert!(validate_settings(dpi, q, w, b, c, g, t, &[1, 3, 5]).is_ok());
+        assert!(validate_settings(dpi, q, w, b, c, g, t, &[0]).is_err());
+    }
 }

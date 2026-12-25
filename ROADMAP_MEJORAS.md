@@ -56,88 +56,114 @@ para una primera versión profesional.
 
 ## Fase 1: definir comportamiento y proteger los datos
 
-### 1.1 Especificar las operaciones destructivas
+> **Estado: IMPLEMENTADA.** Los cinco puntos se implementaron en `src/main.rs`
+> y el `readme.md` se actualizó para reflejar el nuevo contrato.
 
-La implementación revisada elimina el PDF al terminar salvo que se configure
-`keep_pdf`. Antes de modificar ese comportamiento, decidir y documentar el
-contrato:
+### 1.1 Especificar las operaciones destructivas — HECHO
 
-- si conservar el PDF será el comportamiento por defecto;
-- si borrar el original requerirá una opción explícita como `--delete-pdf`;
-- cómo se comportará la opción existente `--keep-pdf` durante una transición.
+Se adoptó la opción más segura: **el PDF original se conserva por defecto** y
+la eliminación requiere permiso explícito.
 
-La opción más segura es conservar el original por defecto y requerir permiso
-explícito para eliminarlo. Si se cambia, incluir aviso de breaking change y
-actualizar README, ayuda de CLI y configuración TOML.
+- Nuevo flag `--delete-pdf` (CLI) y clave `delete-pdf` en `cbzforge.toml`
+  (alias `delete_pdf`): único modo de autorizar el borrado del original.
+- `--keep-pdf` y `keep-pdf` en TOML se mantienen aceptados pero son un **no-op**
+  obsoleto (documentado como tal en la ayuda de CLI y el readme), para no romper
+  invocaciones existentes durante la transición.
+- Combinar `keep-pdf` con `delete-pdf` se trata como configuración
+  contradictoria y aborta con error.
+- Breaking change avisado en `readme.md` (sección "Comportamiento de los datos"
+  y nota en los ejemplos); la ayuda de CLI y la tabla de opciones describen el
+  nuevo comportamiento.
 
-### 1.2 Escribir el CBZ de forma atómica
+### 1.2 Escribir el CBZ de forma atómica — HECHO
 
-Cambiar la escritura directa al destino por un flujo transaccional:
+La escritura directa al destino se sustituyó por la función
+`write_cbz_atomic(temp, final, imágenes)`:
 
-1. Crear un archivo temporal único en el mismo directorio que el CBZ final.
-2. Escribir todas las entradas y finalizar correctamente el ZIP.
-3. Cerrar el archivo y verificar que el proceso de escritura terminó sin error.
-4. Renombrar el temporal al nombre final.
-5. Eliminar el PDF original únicamente después del rename exitoso y solo si la
-   política de borrado lo autoriza.
-6. Limpiar el temporal al fallar, sin ocultar el error original.
+1. Crea un temporal único en el mismo directorio del CBZ final
+   (`temp_cbz_path`: nombre oculto `.stem.cbz.<pid>.<seq>.tmp` con contador
+   atómico global, único por trabajo incluso con conversiones concurrentes).
+2. Escribe todas las entradas y llama a `zip.finish()`, que cierra el archivo y
+   verifica la escritura.
+3. Solo si la escritura terminó sin error, retira el destino existente (caso
+   `--force`) y renombra el temporal al nombre final con `fs::rename`.
+4. El PDF original se elimina únicamente después del rename exitoso y solo si
+   `delete_pdf` está activo.
+5. Si falla la escritura o el rename, el temporal se elimina sin ocultar el
+   error original (los fallos de limpieza se informan por stderr pero no
+   sustituyen al error); el nombre final nunca queda truncado ni parcial.
 
-El temporal debe ser único por trabajo para soportar conversiones concurrentes.
-El nombre final existente no debe quedar truncado si falla la escritura.
+### 1.3 Resolver colisiones de nombres de salida — HECHO
 
-### 1.3 Resolver colisiones de nombres de salida
+Se eligió la política de **abortar el lote** con diagnóstico explícito.
 
-Detectar antes de iniciar el trabajo cuando distintas entradas generan el
-mismo nombre CBZ, incluyendo colisiones por mayúsculas/minúsculas en sistemas
-de archivos que no distinguen el caso.
+- `detect_output_collisions(&pdfs)` se ejecuta en `main` antes de crear el
+  directorio de salida o procesar nada: agrupa las entradas por el stem del CBZ
+  normalizado a minúsculas, de modo que también detecta colisiones que solo se
+  aprecian ignorando mayúsculas/minúsculas (sistemas de archivos insensibles al
+  caso).
+- Si hay conflicto, el programa aborta con un mensaje que enumera cada grupo de
+  entradas en conflicto y termina con código de salida no cero.
+- Ningún worker escribe el mismo destino y el resultado no depende del orden de
+  ejecución: el lote entero se detiene.
+- Tests unitarios cubren: mismo stem en subdirectorios distintos, colisión por
+  caso (`libro.pdf` vs `LIBRO.pdf`) y ausencia de colisión con nombres
+  distintos.
 
-Definir una política explícita:
+### 1.4 Validar argumentos y configuración — HECHO
 
-- abortar el lote con un diagnóstico que enumere las entradas en conflicto; o
-- ofrecer un modo de nombres únicos, sin cambiar silenciosamente los nombres
-  actuales.
+Nueva función `validate_settings(...)` que recibe los valores **efectivos**
+(resueltos con precedencia CLI > TOML > defaults) y se ejecuta en `main` antes
+de crear directorios o procesar archivos:
 
-No permitir que dos workers escriban el mismo destino ni depender del orden de
-ejecución para decidir qué archivo gana.
-
-### 1.4 Validar argumentos y configuración
-
-Validar todos los valores efectivos antes de crear directorios o procesar
-archivos:
-
-- `dpi > 0`;
+- `dpi > 0` (incluidos los DPI por archivo de `--dpi-config`, que ahora también
+  rechazan `0` al parsearse);
 - `quality` entre 1 y 100;
 - `workers > 0`;
-- brillo entre -100 y 100;
-- contraste positivo;
-- gamma positivo;
-- umbral de inversión en el rango documentado;
-- páginas de inversión mayores que cero;
-- umbrales de filtros dentro del tipo/rango admitido.
+- brillo entre -100 y 100 (y finito, no NaN);
+- contraste positivo y finito;
+- gamma positivo y finito;
+- umbral de inversión entre 0.0 y 1.0 (y finito);
+- páginas de inversión ≥ 1 (numeración 1-indexed);
+- `threshold` queda cubierto por su tipo `u8` (0–255), documentado en el código.
 
-Un valor inválido debe producir un error claro y código de salida no cero; no
-debe convertirse silenciosamente en un valor por defecto.
+Un valor inválido produce un error claro en stderr y `exit(1)`; nunca se
+convierte silenciosamente en un default. Tests unitarios cubren cada rango,
+los bordes (1, 100, -100, 100, 0.0, 1.0) y los valores NaN.
 
-### 1.5 Hacer explícitos los errores de recorrido y lectura
+### 1.5 Hacer explícitos los errores de recorrido y lectura — HECHO
 
-Al descubrir archivos:
+`find_pdfs` ahora devuelve `Result<(Vec<PathBuf>, Vec<String>)>`:
 
-- no descartar silenciosamente errores de `WalkDir`;
-- comprobar si la entrada existe y si es archivo o directorio;
-- informar errores de permisos y rutas inaccesibles;
-- aceptar `.pdf` sin distinguir mayúsculas/minúsculas;
-- conservar orden determinista.
+- La entrada se comprueba con `fs::metadata`: si no existe o no es accesible, es
+  un error fatal con mensaje claro (antes se ignoraba en silencio).
+- Si la entrada es un archivo sin extensión `.pdf`, se reporta error en vez de
+  devolver una lista vacía silenciosa.
+- Los errores de `WalkDir` (permisos, rutas inaccesibles) ya no se descartan con
+  `filter_map(|e| e.ok())`: se recopilan como diagnósticos, se informan por
+  stderr y se contabilizan en el resumen final.
+- El tipo de entrada se comprueba explícitamente (`file_type().is_file()`).
+- La extensión `.pdf` se acepta sin distinguir mayúsculas/minúsculas
+  (`eq_ignore_ascii_case`).
+- El orden sigue siendo determinista (`sort` por ruta).
+- El chequeo de magic bytes se mantiene como validación temprana y su
+documentación aclara que **no** es una validación completa del formato PDF.
 
-El chequeo de magic bytes puede seguir siendo una validación temprana, pero no
-debe presentarse como validación completa del formato PDF.
+Además, el proceso ahora termina con código de salida no cero si el lote tuvo
+errores de conversión o de recorrido (antes devolvía éxito siempre).
 
 ### Criterios de aceptación
 
-- Un fallo al escribir no deja un CBZ final parcial.
-- El PDF original se elimina únicamente después de publicar el CBZ final.
-- Las colisiones se detectan antes de escribir.
-- Configuración inválida y errores de recorrido quedan visibles.
-- El comportamiento destructivo está documentado y probado.
+- [x] Un fallo al escribir no deja un CBZ final parcial (escritura atómica con
+      temporal + rename, limpieza al fallar).
+- [x] El PDF original se elimina únicamente después de publicar el CBZ final
+      (y solo con `--delete-pdf` explícito).
+- [x] Las colisiones se detectan antes de escribir (abortan el lote completo).
+- [x] Configuración inválida y errores de recorrido quedan visibles (stderr +
+      código de salida no cero).
+- [x] El comportamiento destructivo está documentado (readme, ayuda de CLI,
+      claves TOML) y cubierto por tests unitarios de colisiones y validación.
+      Pendiente: pruebas de integración del flujo completo (Fase 2.3).
 
 ---
 
@@ -750,10 +776,10 @@ clara que un script multiplataforma complejo.
 
 ## Checklist global de terminado
 
-- [ ] Se conserva el original ante cualquier fallo de conversión o escritura.
-- [ ] No se publican archivos CBZ parciales.
-- [ ] Colisiones y errores de filesystem son explícitos.
-- [ ] La configuración efectiva se valida antes de procesar.
+- [x] Se conserva el original ante cualquier fallo de conversión o escritura. (Fase 1)
+- [x] No se publican archivos CBZ parciales. (Fase 1)
+- [x] Colisiones y errores de filesystem son explícitos. (Fase 1)
+- [x] La configuración efectiva se valida antes de procesar. (Fase 1)
 - [ ] La precedencia CLI/TOML/default está probada.
 - [ ] Los filtros principales tienen tests de casos límite.
 - [ ] La integración verifica el contenido de un CBZ real.
