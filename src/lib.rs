@@ -15,7 +15,8 @@ pub mod reporting;
 // Re-exports de uso frecuente desde main.rs y tests.
 pub use cli::Args;
 pub use config::{
-    Config, EffectiveSettings, load_config, parse_dpi_config, resolve_settings, validate_settings,
+    Config, ConversionSettings, EffectiveSettings, ImageFilters, InversionSettings,
+    RuntimeSettings, load_config, parse_dpi_config, resolve_settings, validate_settings,
 };
 pub use conversion::{
     archive::{temp_cbz_path, write_cbz_atomic},
@@ -32,11 +33,11 @@ pub use reporting::{
     write_error_report,
 };
 
+use crate::error::Result as DomainResult;
 use anyhow::Result;
 use indicatif::MultiProgress;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use rayon::ThreadPoolBuilder;
-use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 
@@ -48,38 +49,29 @@ pub fn run(args: &Args) -> Result<i32> {
     let config = match load_config(&args.config) {
         Ok(cfg) => cfg,
         Err(e) => {
-            eprintln!("⚠️  No se pudo leer el archivo de configuración: {e}");
+            eprintln!("⚠️  No se pudo leer el archivo de configuración: {}", e.full_message());
             None
         }
     };
 
-    // Resolución de valores efectivos: CLI > config TOML > valor por defecto.
-    let settings = resolve_settings(args, config.as_ref());
-
-    // Política destructiva: los PDFs se conservan por defecto; la eliminación
-    // requiere permiso explícito (--delete-pdf). keep-pdf es obsoleto (no-op),
-    // pero combinarlo con delete-pdf es una contradicción que debe fallar.
-    if settings.keep_pdf && settings.delete_pdf {
-        eprintln!(
-            "❌ Configuración contradictoria: keep-pdf y delete-pdf no pueden combinarse."
-        );
-        return Ok(1);
-    }
+    // Resolución de valores efectivos: CLI > TOML > valor por defecto. Las
+    // combinaciones contradictorias (keep-pdf con delete-pdf, --invert con
+    // --no-invert, etc.) son errores aquí. La política destructiva es
+    // explícita: los PDFs se conservan por defecto y la eliminación requiere
+    // permiso (--delete-pdf); keep-pdf es obsoleto (no-op).
+    let settings = match resolve_settings(args, config.as_ref()) {
+        Ok(settings) => settings,
+        Err(e) => {
+            eprintln!("❌ {}", e.full_message());
+            return Ok(1);
+        }
+    };
 
     // validar todos los valores efectivos (CLI > TOML > defaults) antes
     // de crear directorios o procesar archivos. Un valor inválido termina con
     // código de salida no cero y un mensaje claro.
-    if let Err(e) = validate_settings(
-        settings.dpi,
-        settings.quality,
-        settings.workers,
-        settings.brightness,
-        settings.contrast,
-        settings.gamma,
-        settings.invert_threshold,
-        &settings.invert_pages,
-    ) {
-        eprintln!("❌ Configuración inválida: {e}");
+    if let Err(e) = validate_settings(&settings) {
+        eprintln!("❌ Configuración inválida: {}", e.full_message());
         return Ok(1);
     }
 
@@ -102,7 +94,7 @@ pub fn run(args: &Args) -> Result<i32> {
     let (pdfs, walk_errors) = match find_pdfs(&input_path) {
         Ok(pair) => pair,
         Err(e) => {
-            eprintln!("❌ {e}");
+            eprintln!("❌ {}", e.full_message());
             return Ok(1);
         }
     };
@@ -120,24 +112,27 @@ pub fn run(args: &Args) -> Result<i32> {
 
     // detectar colisiones de nombres de salida antes de procesar nada.
     if let Err(e) = detect_output_collisions(&pdfs) {
-        eprintln!("❌ {e}");
+        eprintln!("❌ {}", e.full_message());
         return Ok(1);
     }
 
-    print_batch_header(total, settings.dpi, settings.quality, settings.workers);
+    print_batch_header(
+        total,
+        settings.conversion.dpi,
+        settings.conversion.quality,
+        settings.runtime.workers,
+    );
 
     // barra de progreso global (PDFs completados).
     let progress = MultiProgress::new();
     let global_bar = create_global_bar(total, &progress);
-
-    let invert_pages_set: HashSet<usize> = settings.invert_pages.iter().copied().collect();
 
     // Leer configuración de DPI por archivo si se proporciona.
     let dpi_config = match args.dpi_config.as_ref() {
         Some(p) => match parse_dpi_config(p.as_path()) {
             Ok(map) => Some(map),
             Err(e) => {
-                eprintln!("⚠️  No se pudo leer el archivo de configuración de DPI: {e}");
+                eprintln!("⚠️  No se pudo leer el archivo de configuración de DPI: {}", e.full_message());
                 None
             }
         },
@@ -150,18 +145,18 @@ pub fn run(args: &Args) -> Result<i32> {
     // `had_errors` es verdadero si al menos una conversión falló o hubo
     // errores de recorrido; en ese caso el proceso termina con código no cero.
     let had_errors = ThreadPoolBuilder::new()
-        .num_threads(settings.workers)
+        .num_threads(settings.runtime.workers)
         .build()
         .unwrap()
         .install(|| {
-            let results: Vec<Result<bool, String>> = pdfs
+            let results: Vec<DomainResult<bool>> = pdfs
                 .into_par_iter()
                 .map(|pdf| {
                     // --- Validación temprana de magic bytes %PDF ---
                     if let Err(e) = validate_pdf_magic(&pdf) {
-                        let msg = e.to_string();
-                        progress.suspend(|| eprintln!("❌ {}", msg));
-                        return Err(msg);
+                        let message = e.full_message();
+                        progress.suspend(|| eprintln!("❌ {}", message));
+                        return Err(e);
                     }
 
                     let dpi_override = dpi_config.as_ref().and_then(|map| {
@@ -172,29 +167,18 @@ pub fn run(args: &Args) -> Result<i32> {
                     match pdf_to_cbz(
                         &pdf,
                         &output_dir,
-                        settings.dpi,
-                        settings.quality,
-                        args.force,
-                        settings.delete_pdf,
-                        settings.invert,
-                        &invert_pages_set,
-                        settings.invert_threshold,
-                        settings.grayscale,
-                        settings.threshold,
-                        settings.brightness,
-                        settings.contrast,
-                        settings.gamma,
+                        &settings.conversion,
+                        &settings.runtime,
                         dpi_override,
-                        settings.workers,
-                        settings.max_retries,
                         &progress,
                     ) {
                         Ok(success) => Ok(success),
                         Err(error) => {
-                            progress.suspend(|| {
-                                eprintln!("❌ Error procesando {}: {:#}", pdf.display(), error)
-                            });
-                            Err(error.to_string())
+                            let message = error.full_message();
+                            let display = pdf.display().to_string();
+                            progress
+                                .suspend(|| eprintln!("❌ Error procesando {}: {}", display, message));
+                            Err(error)
                         }
                     }
                 })
@@ -208,7 +192,7 @@ pub fn run(args: &Args) -> Result<i32> {
                 match res {
                     Ok(true) => ok_count += 1,
                     Ok(false) => {} // ya existe o sin imágenes, no es error
-                    Err(msg) => errors.push((pdf.clone(), msg.clone())),
+                    Err(error) => errors.push((pdf.clone(), error.full_message())),
                 }
                 global_bar.inc(1);
             }
@@ -246,6 +230,10 @@ pub fn exit_code(result: Result<i32>) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::conversion::pipeline::retry_operation;
+    use crate::error::{AppError, ErrorKind};
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashSet;
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -282,75 +270,90 @@ mod tests {
     // Tests de validación de configuración
     // ------------------------------------------------------------------
 
-    fn valid_settings() -> (u32, u8, usize, f32, f32, f32, f32, Vec<usize>) {
-        (200, 90, 4, 0.0, 1.0, 1.0, 0.0, vec![])
+    fn valid_settings() -> EffectiveSettings {
+        resolve_settings(&Args::default(), None).expect("los defaults son válidos")
     }
 
     #[test]
     fn defaults_pass_validation() {
-        let (dpi, q, w, b, c, g, t, p) = valid_settings();
-        assert!(validate_settings(dpi, q, w, b, c, g, t, &p).is_ok());
+        assert!(validate_settings(&valid_settings()).is_ok());
     }
 
     #[test]
     fn zero_dpi_rejected() {
-        let (_dpi, q, w, b, c, g, t, p) = valid_settings();
-        assert!(validate_settings(0, q, w, b, c, g, t, &p).is_err());
+        let mut s = valid_settings();
+        s.conversion.dpi = 0;
+        assert!(validate_settings(&s).is_err());
     }
 
     #[test]
     fn quality_out_of_range_rejected() {
         for bad in [0u8, 101, 255] {
-            let (dpi, _, w, b, c, g, t, p) = valid_settings();
-            assert!(validate_settings(dpi, bad, w, b, c, g, t, &p).is_err(), "quality={bad}");
+            let mut s = valid_settings();
+            s.conversion.quality = bad;
+            assert!(validate_settings(&s).is_err(), "quality={bad}");
         }
-        let (dpi, _, w, b, c, g, t, p) = valid_settings();
-        assert!(validate_settings(dpi, 1, w, b, c, g, t, &p).is_ok());
-        assert!(validate_settings(dpi, 100, w, b, c, g, t, &p).is_ok());
+        let mut s = valid_settings();
+        s.conversion.quality = 1;
+        assert!(validate_settings(&s).is_ok());
+        s.conversion.quality = 100;
+        assert!(validate_settings(&s).is_ok());
     }
 
     #[test]
     fn zero_workers_rejected() {
-        let (dpi, q, _, b, c, g, t, p) = valid_settings();
-        assert!(validate_settings(dpi, q, 0, b, c, g, t, &p).is_err());
+        let mut s = valid_settings();
+        s.runtime.workers = 0;
+        assert!(validate_settings(&s).is_err());
     }
 
     #[test]
     fn brightness_bounds_rejected() {
-        let (dpi, q, w, _, c, g, t, p) = valid_settings();
-        assert!(validate_settings(dpi, q, w, -100.0, c, g, t, &p).is_ok());
-        assert!(validate_settings(dpi, q, w, 100.0, c, g, t, &p).is_ok());
-        assert!(validate_settings(dpi, q, w, -100.1, c, g, t, &p).is_err());
-        assert!(validate_settings(dpi, q, w, 100.1, c, g, t, &p).is_err());
-        assert!(validate_settings(dpi, q, w, f32::NAN, c, g, t, &p).is_err());
+        for bad in [-100.1f32, 100.1, f32::NAN] {
+            let mut s = valid_settings();
+            s.conversion.filters.brightness = bad;
+            assert!(validate_settings(&s).is_err(), "brightness={bad}");
+        }
+        let mut s = valid_settings();
+        s.conversion.filters.brightness = 100.0;
+        assert!(validate_settings(&s).is_ok());
+        s.conversion.filters.brightness = -100.0;
+        assert!(validate_settings(&s).is_ok());
     }
 
     #[test]
     fn contrast_and_gamma_must_be_positive() {
-        let (dpi, q, w, b, _, g, t, p) = valid_settings();
-        assert!(validate_settings(dpi, q, w, b, 0.0, g, t, &p).is_err());
-        assert!(validate_settings(dpi, q, w, b, -1.0, g, t, &p).is_err());
-        assert!(validate_settings(dpi, q, w, b, f32::NAN, g, t, &p).is_err());
-        assert!(validate_settings(dpi, q, w, b, 1.0, 0.0, t, &p).is_err());
-        assert!(validate_settings(dpi, q, w, b, 1.0, -0.5, t, &p).is_err());
-        assert!(validate_settings(dpi, q, w, b, 1.0, f32::NAN, t, &p).is_err());
+        for bad in [0.0f32, -1.0, f32::NAN] {
+            let mut s = valid_settings();
+            s.conversion.filters.contrast = bad;
+            assert!(validate_settings(&s).is_err(), "contrast={bad}");
+            let mut s = valid_settings();
+            s.conversion.filters.gamma = bad;
+            assert!(validate_settings(&s).is_err(), "gamma={bad}");
+        }
     }
 
     #[test]
     fn invert_threshold_bounds_rejected() {
-        let (dpi, q, w, b, c, g, _, p) = valid_settings();
-        assert!(validate_settings(dpi, q, w, b, c, g, 0.0, &p).is_ok());
-        assert!(validate_settings(dpi, q, w, b, c, g, 1.0, &p).is_ok());
-        assert!(validate_settings(dpi, q, w, b, c, g, -0.1, &p).is_err());
-        assert!(validate_settings(dpi, q, w, b, c, g, 1.1, &p).is_err());
-        assert!(validate_settings(dpi, q, w, b, c, g, f32::NAN, &p).is_err());
+        for bad in [-0.1f32, 1.1, f32::NAN] {
+            let mut s = valid_settings();
+            s.conversion.inversion.luminance_threshold = bad;
+            assert!(validate_settings(&s).is_err(), "threshold={bad}");
+        }
+        let mut s = valid_settings();
+        s.conversion.inversion.luminance_threshold = 0.0;
+        assert!(validate_settings(&s).is_ok());
+        s.conversion.inversion.luminance_threshold = 1.0;
+        assert!(validate_settings(&s).is_ok());
     }
 
     #[test]
     fn invert_pages_are_one_indexed() {
-        let (dpi, q, w, b, c, g, t, _) = valid_settings();
-        assert!(validate_settings(dpi, q, w, b, c, g, t, &[1, 3, 5]).is_ok());
-        assert!(validate_settings(dpi, q, w, b, c, g, t, &[0]).is_err());
+        let mut s = valid_settings();
+        s.conversion.inversion.pages = HashSet::from([1, 3, 5]);
+        assert!(validate_settings(&s).is_ok());
+        s.conversion.inversion.pages = HashSet::from([0]);
+        assert!(validate_settings(&s).is_err());
     }
 
     // ------------------------------------------------------------------
@@ -602,15 +605,14 @@ mod tests {
     }
 
     #[test]
-    fn load_config_ignores_unknown_keys() {
-        // Comportamiento actual: serde ignora claves no declaradas (no hay
-        // deny_unknown_fields). Un typo en el TOML pasa desapercibido; si se
-        // quiere endurecer.
+    fn load_config_rejects_unknown_keys() {
+        // deny_unknown_fields: un typo en el TOML produce un error de parseo
+        // explícito en lugar de ignorarse en silencio.
         let dir = test_dir("cfg-unknown");
         let path = dir.join("cbzforge.toml");
         fs::write(&path, "clave-desconocida = 1\ndpi = 300\n").unwrap();
-        let cfg = load_config(&path).unwrap().unwrap();
-        assert_eq!(cfg.dpi, Some(300));
+        let err = load_config(&path).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Config);
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -647,18 +649,19 @@ mod tests {
 
     #[test]
     fn resolve_uses_defaults_when_nothing_else() {
-        let s = resolve_settings(&Args::default(), None);
-        assert_eq!(s.dpi, 200);
-        assert_eq!(s.quality, 90);
-        assert_eq!(s.workers, 4);
-        assert_eq!(s.invert_threshold, 0.0);
-        assert_eq!(s.brightness, 0.0);
-        assert_eq!(s.contrast, 1.0);
-        assert_eq!(s.gamma, 1.0);
-        assert_eq!(s.max_retries, 3);
-        assert!(!s.keep_pdf && !s.delete_pdf && !s.invert && !s.grayscale);
-        assert!(s.threshold.is_none());
-        assert!(s.invert_pages.is_empty());
+        let s = resolve_settings(&Args::default(), None).unwrap();
+        assert_eq!(s.conversion.dpi, 200);
+        assert_eq!(s.conversion.quality, 90);
+        assert_eq!(s.runtime.workers, 4);
+        assert_eq!(s.conversion.inversion.luminance_threshold, 0.0);
+        assert_eq!(s.conversion.filters.brightness, 0.0);
+        assert_eq!(s.conversion.filters.contrast, 1.0);
+        assert_eq!(s.conversion.filters.gamma, 1.0);
+        assert_eq!(s.runtime.max_retries, 3);
+        assert!(!s.runtime.keep_pdf && !s.runtime.delete_pdf);
+        assert!(!s.conversion.inversion.enabled && !s.conversion.filters.grayscale);
+        assert!(s.conversion.filters.threshold.is_none());
+        assert!(s.conversion.inversion.pages.is_empty());
     }
 
     #[test]
@@ -672,13 +675,13 @@ mod tests {
             threshold: Some(200),
             ..Default::default()
         };
-        let s = resolve_settings(&Args::default(), Some(&cfg));
-        assert_eq!(s.dpi, 300);
-        assert_eq!(s.quality, 50);
-        assert_eq!(s.workers, 2);
-        assert!(s.invert);
-        assert!(s.grayscale);
-        assert_eq!(s.threshold, Some(200));
+        let s = resolve_settings(&Args::default(), Some(&cfg)).unwrap();
+        assert_eq!(s.conversion.dpi, 300);
+        assert_eq!(s.conversion.quality, 50);
+        assert_eq!(s.runtime.workers, 2);
+        assert!(s.conversion.inversion.enabled);
+        assert!(s.conversion.filters.grayscale);
+        assert_eq!(s.conversion.filters.threshold, Some(200));
     }
 
     #[test]
@@ -695,44 +698,205 @@ mod tests {
             invert_pages: vec![7],
             ..Args::default()
         };
-        let s = resolve_settings(&args, Some(&cfg));
-        assert_eq!(s.dpi, 600);
-        assert_eq!(s.invert_pages, vec![7]); // lista CLI no vacía gana
+        let s = resolve_settings(&args, Some(&cfg)).unwrap();
+        assert_eq!(s.conversion.dpi, 600);
+        assert_eq!(s.conversion.inversion.pages, HashSet::from([7])); // lista CLI no vacía gana
 
         // Lista CLI vacía (omitida) -> conserva el valor TOML.
         let args = Args {
             dpi: Some(600),
             ..Args::default()
         };
-        let s = resolve_settings(&args, Some(&cfg));
-        assert_eq!(s.invert_pages, vec![1, 2]);
+        let s = resolve_settings(&args, Some(&cfg)).unwrap();
+        assert_eq!(s.conversion.inversion.pages, HashSet::from([1, 2]));
     }
 
     #[test]
     fn resolve_boolean_flags_from_toml_and_cli() {
         // TOML puede activar los booleanos.
         let cfg = Config {
-            keep_pdf: Some(true),
             delete_pdf: Some(true),
             invert: Some(true),
             ..Default::default()
         };
-        let s = resolve_settings(&Args::default(), Some(&cfg));
-        assert!(s.keep_pdf && s.delete_pdf && s.invert);
+        let s = resolve_settings(&Args::default(), Some(&cfg)).unwrap();
+        assert!(s.runtime.delete_pdf && s.conversion.inversion.enabled);
 
         // CLI también puede activarlos (sin TOML).
         let args = Args {
             delete_pdf: true,
             ..Args::default()
         };
-        let s = resolve_settings(&args, None);
-        assert!(s.delete_pdf && !s.keep_pdf);
+        let s = resolve_settings(&args, None).unwrap();
+        assert!(s.runtime.delete_pdf && !s.runtime.keep_pdf);
+    }
 
-        // Limitación conocida: un flag de CLI en falso no puede desactivar un
-        // valor verdadero del TOML, porque el bool de Clap con default false
-        // no distingue "omitido" de "explícito en falso".
-        let args = Args::default();
-        let s = resolve_settings(&args, Some(&cfg));
-        assert!(s.keep_pdf);
+    #[test]
+    fn resolve_no_flags_override_toml_booleans() {
+        // La negación explícita de la CLI desactiva un valor verdadero del
+        // TOML: precedencia completa CLI explícito > TOML > default.
+        let cfg = Config {
+            invert: Some(true),
+            grayscale: Some(true),
+            delete_pdf: Some(true),
+            ..Default::default()
+        };
+        let args = Args {
+            no_invert: true,
+            no_grayscale: true,
+            no_delete_pdf: true,
+            ..Args::default()
+        };
+        let s = resolve_settings(&args, Some(&cfg)).unwrap();
+        assert!(!s.conversion.inversion.enabled);
+        assert!(!s.conversion.filters.grayscale);
+        assert!(!s.runtime.delete_pdf);
+    }
+
+    #[test]
+    fn resolve_contradictory_flags_are_errors() {
+        // --invert con --no-invert.
+        let args = Args {
+            invert: true,
+            no_invert: true,
+            ..Args::default()
+        };
+        let err = resolve_settings(&args, None).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Config);
+        assert!(err.to_string().contains("contradictoria"));
+
+        // keep-pdf con delete-pdf (ambos en CLI).
+        let args = Args {
+            keep_pdf: true,
+            delete_pdf: true,
+            ..Args::default()
+        };
+        assert!(resolve_settings(&args, None).is_err());
+
+        // keep-pdf del TOML con delete-pdf de la CLI.
+        let cfg = Config {
+            keep_pdf: Some(true),
+            ..Default::default()
+        };
+        let args = Args {
+            delete_pdf: true,
+            ..Args::default()
+        };
+        assert!(resolve_settings(&args, Some(&cfg)).is_err());
+
+        // --no-keep-pdf cancela el keep-pdf del TOML y permite --delete-pdf.
+        let args = Args {
+            no_keep_pdf: true,
+            delete_pdf: true,
+            ..Args::default()
+        };
+        let s = resolve_settings(&args, Some(&cfg)).unwrap();
+        assert!(!s.runtime.keep_pdf && s.runtime.delete_pdf);
+    }
+
+    // ------------------------------------------------------------------
+    // Tests de errores de dominio y reintentos
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn error_kind_retryability_classification() {
+        // Solo los errores transitorios/IO se reintentan; el resto es
+        // determinista y no debe repetirse.
+        assert!(!ErrorKind::Config.is_retryable());
+        assert!(!ErrorKind::Pdf.is_retryable());
+        assert!(!ErrorKind::Encoding.is_retryable());
+        assert!(!ErrorKind::Archive.is_retryable());
+        assert!(!ErrorKind::Collision.is_retryable());
+        assert!(ErrorKind::Io.is_retryable());
+        assert!(ErrorKind::Transient.is_retryable());
+    }
+
+    #[test]
+    fn app_error_keeps_context_and_source_chain() {
+        let io_err = std::io::Error::new(std::io::ErrorKind::NotFound, "no existe");
+        let err = AppError::with_source(ErrorKind::Io, io_err, "Leer archivo.pdf");
+        // Display es el contexto legible; full_message añade la cadena.
+        assert_eq!(err.to_string(), "Leer archivo.pdf");
+        let full = err.full_message();
+        assert!(full.contains("Leer archivo.pdf"));
+        assert!(full.contains("no existe"));
+    }
+
+    #[test]
+    fn retry_operation_does_not_retry_permanent_errors() {
+        let calls = Cell::new(0);
+        let retries = Cell::new(0);
+        let result: std::result::Result<(), AppError> = retry_operation(
+            3,
+            |_| {
+                calls.set(calls.get() + 1);
+                Err(AppError::new(ErrorKind::Pdf, "PDF inválido"))
+            },
+            |_, _, _| retries.set(retries.get() + 1),
+        );
+        assert!(result.is_err());
+        assert_eq!(calls.get(), 1, "un error permanente no se reintenta");
+        assert_eq!(retries.get(), 0);
+    }
+
+    #[test]
+    fn retry_operation_retries_recoverable_until_success() {
+        let calls = Cell::new(0);
+        let reported: RefCell<Vec<(usize, usize)>> = RefCell::new(Vec::new());
+        let result: std::result::Result<u32, AppError> = retry_operation(
+            3,
+            |_| {
+                let n = calls.get() + 1;
+                calls.set(n);
+                if n < 3 {
+                    Err(AppError::new(ErrorKind::Io, "E/S transitorio"))
+                } else {
+                    Ok(42)
+                }
+            },
+            |attempt, total, _| reported.borrow_mut().push((attempt, total)),
+        );
+        assert_eq!(result.unwrap(), 42);
+        assert_eq!(calls.get(), 3);
+        // Se informa intento actual y total (4 = max_retries + 1).
+        assert_eq!(*reported.borrow(), vec![(1, 4), (2, 4)]);
+    }
+
+    #[test]
+    fn retry_operation_exhausts_and_preserves_final_error() {
+        let calls = Cell::new(0);
+        let result: std::result::Result<(), AppError> = retry_operation(
+            2,
+            |_| {
+                calls.set(calls.get() + 1);
+                Err(AppError::new(
+                    ErrorKind::Io,
+                    format!("fallo intento {}", calls.get()),
+                ))
+            },
+            |_, _, _| {},
+        );
+        let err = result.unwrap_err();
+        assert_eq!(calls.get(), 3, "max_retries=2 => 3 intentos totales");
+        // Se preserva el error final completo, no el primero.
+        assert!(
+            err.to_string().contains("fallo intento 3"),
+            "error final preservado: {err}"
+        );
+    }
+
+    #[test]
+    fn retry_operation_zero_retries_is_single_attempt() {
+        let calls = Cell::new(0);
+        let result: std::result::Result<(), AppError> = retry_operation(
+            0,
+            |_| {
+                calls.set(calls.get() + 1);
+                Err(AppError::new(ErrorKind::Io, "E/S"))
+            },
+            |_, _, _| panic!("con max_retries=0 no debe reintentar"),
+        );
+        assert!(result.is_err());
+        assert_eq!(calls.get(), 1);
     }
 }

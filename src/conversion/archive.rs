@@ -1,6 +1,6 @@
 //! Codificación y escritura CBZ.
 
-use anyhow::{Context, Result};
+use crate::error::{AppError, ErrorKind, Result};
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -30,17 +30,35 @@ pub fn write_cbz_atomic(
     images: &[(String, Vec<u8>)],
 ) -> Result<()> {
     let write = (|| -> Result<()> {
-        let file = fs::File::create(temp_path)
-            .with_context(|| format!("Crear temporal {}", temp_path.display()))?;
+        let file = fs::File::create(temp_path).map_err(|e| {
+            AppError::with_source(
+                ErrorKind::Archive,
+                e,
+                format!("Crear temporal {}", temp_path.display()),
+            )
+        })?;
         let mut zip = zip::ZipWriter::new(file);
         let options =
             FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
         for (name, content) in images {
-            zip.start_file(name.clone(), options)?;
-            std::io::copy(&mut Cursor::new(content), &mut zip)?;
+            zip.start_file(name.clone(), options).map_err(|e| {
+                AppError::with_source(
+                    ErrorKind::Archive,
+                    e,
+                    format!("Añadir entrada {name} al CBZ"),
+                )
+            })?;
+            std::io::copy(&mut Cursor::new(content), &mut zip).map_err(|e| {
+                AppError::with_source(
+                    ErrorKind::Archive,
+                    e,
+                    format!("Escribir entrada {name} en el CBZ"),
+                )
+            })?;
         }
         // `finish` cierra el archivo y verifica que la escritura terminó bien.
-        zip.finish()?;
+        zip.finish()
+            .map_err(|e| AppError::with_source(ErrorKind::Archive, e, "Finalizar CBZ".to_string()))?;
         Ok(())
     })();
 
@@ -63,11 +81,21 @@ pub fn write_cbz_atomic(
         if final_path.exists() {
             // Solo se llega aquí con --force (la existencia sin --force ya se
             // rechazó antes). El retiro ocurre tras una escritura completa.
-            fs::remove_file(final_path)
-                .with_context(|| format!("Retirar {}", final_path.display()))?
+            fs::remove_file(final_path).map_err(|e| {
+                AppError::with_source(
+                    ErrorKind::Archive,
+                    e,
+                    format!("Retirar {}", final_path.display()),
+                )
+            })?;
         }
-        fs::rename(temp_path, final_path)
-            .with_context(|| format!("Publicar {}", final_path.display()))?;
+        fs::rename(temp_path, final_path).map_err(|e| {
+            AppError::with_source(
+                ErrorKind::Archive,
+                e,
+                format!("Publicar {}", final_path.display()),
+            )
+        })?;
         Ok(())
     })();
 

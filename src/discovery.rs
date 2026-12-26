@@ -1,6 +1,6 @@
 //! Validación de entrada y enumeración determinista de PDFs.
 
-use anyhow::{Context, Result};
+use crate::error::{AppError, ErrorKind, Result};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,8 +16,13 @@ pub fn find_pdfs(path: &Path) -> Result<(Vec<PathBuf>, Vec<String>)> {
     let mut pdfs: Vec<PathBuf> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
 
-    let metadata = fs::metadata(path)
-        .map_err(|e| anyhow::anyhow!("Entrada no accesible {}: {}", path.display(), e))?;
+    let metadata = fs::metadata(path).map_err(|e| {
+        AppError::with_source(
+            ErrorKind::Io,
+            e,
+            format!("Entrada no accesible {}", path.display()),
+        )
+    })?;
 
     if metadata.is_file() {
         if path
@@ -26,9 +31,12 @@ pub fn find_pdfs(path: &Path) -> Result<(Vec<PathBuf>, Vec<String>)> {
         {
             pdfs.push(path.to_path_buf());
         } else {
-            return Err(anyhow::anyhow!(
-                "El archivo de entrada {} no tiene extensión .pdf",
-                path.display()
+            return Err(AppError::new(
+                ErrorKind::Io,
+                format!(
+                    "El archivo de entrada {} no tiene extensión .pdf",
+                    path.display()
+                ),
             ));
         }
     } else if metadata.is_dir() {
@@ -52,9 +60,9 @@ pub fn find_pdfs(path: &Path) -> Result<(Vec<PathBuf>, Vec<String>)> {
             }
         }
     } else {
-        return Err(anyhow::anyhow!(
-            "La entrada {} no es un archivo ni un directorio",
-            path.display()
+        return Err(AppError::new(
+            ErrorKind::Io,
+            format!("La entrada {} no es un archivo ni un directorio", path.display()),
         ));
     }
 
@@ -74,17 +82,20 @@ pub fn validate_pdf_magic(path: &Path) -> Result<()> {
     let data = match fs::read(path) {
         Ok(d) => d,
         Err(e) => {
-            return Err(anyhow::anyhow!(
-                "No se puede leer {}: {}",
-                path.display(),
-                e
+            return Err(AppError::with_source(
+                ErrorKind::Io,
+                e,
+                format!("No se puede leer {}", path.display()),
             ))
         }
     };
     if data.len() < 5 || !data.starts_with(b"%PDF") {
-        return Err(anyhow::anyhow!(
-            "{} no es un archivo PDF válido (faltan los magic bytes '%PDF')",
-            path.display()
+        return Err(AppError::new(
+            ErrorKind::Pdf,
+            format!(
+                "{} no es un archivo PDF válido (faltan los magic bytes '%PDF')",
+                path.display()
+            ),
         ));
     }
     Ok(())
@@ -100,9 +111,13 @@ pub fn detect_output_collisions(pdfs: &[PathBuf]) -> Result<()> {
     for pdf in pdfs {
         let stem = pdf
             .file_stem()
-            .context("Obtener nombre del archivo")?
-            .to_string_lossy()
-            .to_lowercase();
+            .map(|s| s.to_string_lossy().to_lowercase())
+            .ok_or_else(|| {
+                AppError::new(
+                    ErrorKind::Io,
+                    format!("Obtener nombre de archivo para {}", pdf.display()),
+                )
+            })?;
         groups.entry(stem).or_default().push(pdf.clone());
     }
 
@@ -125,5 +140,5 @@ pub fn detect_output_collisions(pdfs: &[PathBuf]) -> Result<()> {
             msg.push_str(&format!("    - {}\n", p.display()));
         }
     }
-    Err(anyhow::anyhow!(msg))
+    Err(AppError::new(ErrorKind::Collision, msg))
 }

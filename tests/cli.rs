@@ -16,7 +16,11 @@ fn help_lists_options_and_exits_zero() {
     for expected in [
         "--delete-pdf",
         "--keep-pdf",
+        "--no-delete-pdf",
         "--force",
+        "--invert",
+        "--no-invert",
+        "--grayscale",
         "--dpi-config",
         "--config",
         "--max-retries",
@@ -83,6 +87,26 @@ fn invalid_effective_settings_exit_one() {
 fn contradictory_keep_and_delete_pdf_exit_one() {
     let dir = temp_dir("cli-contradiction");
     let res = run(&dir, &["--keep-pdf", "--delete-pdf"]);
+    assert_eq!(res.code, Some(1));
+    assert!(res.stderr.contains("contradictoria"), "stderr: {}", res.stderr);
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn contradictory_invert_and_no_invert_exit_one() {
+    let dir = temp_dir("cli-invert-contradiction");
+    // --invert y --no-invert a la vez es contradictorio: no se elige
+    // arbitrariamente entre ambos.
+    let res = run(&dir, &["--invert", "--no-invert"]);
+    assert_eq!(res.code, Some(1));
+    assert!(res.stderr.contains("contradictoria"), "stderr: {}", res.stderr);
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn contradictory_grayscale_and_no_grayscale_exit_one() {
+    let dir = temp_dir("cli-grayscale-contradiction");
+    let res = run(&dir, &["--grayscale", "--no-grayscale"]);
     assert_eq!(res.code, Some(1));
     assert!(res.stderr.contains("contradictoria"), "stderr: {}", res.stderr);
     fs::remove_dir_all(&dir).ok();

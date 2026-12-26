@@ -14,9 +14,10 @@ Convierte archivos PDF a formato **CBZ** (ZIP con imágenes comprimidas), ideal 
 - ✅ **Inversión de colores (efecto negativo)** en las imágenes de salida
 - ✅ **Filtros de calidad de imagen**: escala de grises, binarización blanco/negro y ajuste de brillo/contraste/gamma
 - ✅ **Control de DPI por archivo** mediante archivo de configuración (`--dpi-config`)
-- ✅ **Configuración mediante archivo TOML** (`cbzforge.toml`) con valores por defecto sobrescribibles por CLI (`--config`)
+- ✅ **Configuración mediante archivo TOML** (`cbzforge.toml`) con valores por defecto sobrescribibles por CLI (`--config`); las claves desconocidas se rechazan explícitamente
+- ✅ **Precedencia completa CLI > TOML > defaults** también para booleanos: flags `--no-*` (`--no-invert`, `--no-grayscale`, `--no-delete-pdf`, `--no-keep-pdf`) para desactivar valores del TOML sin editar el archivo
 - ✅ **Validación temprana de entrada**: verifica los magic bytes `%PDF` antes de renderizar
-- ✅ **Manejo de errores por archivo sin detener el lote**: reintentos automáticos (`--max-retries`) y reporte final de fallos (`errores.log`)
+- ✅ **Manejo de errores por archivo sin detener el lote**: reintentos acotados solo de errores transitorios de E/S (`--max-retries`) y reporte final de fallos con la cadena completa del error (`errores.log`)
 - ✅ Barra de progreso y registro detallado de actividades (logging)
 
 ## Requisitos
@@ -43,7 +44,7 @@ filtros y conversión sin depender de la ejecución del binario:
 - **`src/lib.rs`** — punto de entrada de la aplicación (`run()`, `exit_code()`) y
   re-exports de todos los módulos.
 - **`src/cli.rs`** — definición de argumentos con Clap (`Args`).
-- **`src/config.rs`** — carga, fusión y validación de TOML y DPI por archivo.
+- **`src/config.rs`** — fuentes de configuración (TOML y DPI por archivo), settings efectivos (`ConversionSettings`, `RuntimeSettings`), precedencia y validación.
 - **`src/discovery.rs`** — validación de entrada y enumeración determinista de PDFs.
 - **`src/image/filters.rs`** — filtros puros de RGB.
 - **`src/conversion/pdf.rs`** — renderizado Hayro de PDFs a imágenes.
@@ -73,7 +74,7 @@ cbzforge/
 │   ├── main.rs            # Adaptador CLI (solo parsea argumentos y llama a la lib)
 │   ├── lib.rs             # Biblioteca interna con toda la lógica de negocio
 │   ├── cli.rs             # Definición de argumentos Clap (Args)
-│   ├── config.rs          # Carga/fusión/validación de TOML y DPI por archivo
+│   ├── config.rs          # Fuentes TOML/DPI, settings efectivos y validación
 │   ├── discovery.rs       # Validación de entrada y enumeración de PDFs
 │   ├── image/
 │   │   ├── mod.rs
@@ -196,16 +197,29 @@ Se aplican los filtros en este orden sobre cada página renderizada:
 | `--workers`       | `4`         | Número de workers en paralelo                        |
 | `--force`         | —           | Sobrescribe CBZs existentes sin preguntar            |
 | `--keep-pdf`      | —           | (Obsoleto, no-op) Los PDFs ya se conservan por defecto |
+| `--no-keep-pdf`   | —           | Anula un `keep-pdf = true` del TOML (la opción está obsoleta) |
 | `--delete-pdf`    | —           | Elimina el PDF original tras publicar el CBZ (permiso explícito) |
+| `--no-delete-pdf` | —           | Desactiva el borrado (anula un `delete-pdf = true` del TOML) |
 | `--invert`        | —           | Invierte los colores de cada página (efecto negativo)|
+| `--no-invert`     | —           | Desactiva la inversión (anula un `invert = true` del TOML) |
+| `--invert-pages`  | —           | Páginas específicas a invertir (1-indexed, separadas por coma, ej: `1,3,5`) |
+| `--invert-threshold`| `0.0`     | Umbral de brillo (0.0–1.0): solo invierte si la luminancia promedio supera este valor |
 | `--grayscale`     | —           | Convierte las páginas a escala de grises sin inversión |
+| `--no-grayscale`  | —           | Desactiva la escala de grises (anula un `grayscale = true` del TOML) |
 | `--threshold`     | —           | Umbral binarización blanco/negro (0–255)              |
 | `--brightness`    | `0`         | Ajuste de brillo en porcentaje (-100 a 100)           |
 | `--contrast`      | `1.0`       | Factor de contraste (1.0 = sin cambio)                |
 | `--gamma`         | `1.0`       | Corrección gamma (1.0 = sin cambio)                   |
 | `--dpi-config`    | —           | Archivo con sobrescritura de DPI por PDF (`nombre.pdf=300`)|
 | `--config`        | `cbzforge.toml` | Archivo de configuración TOML con opciones frecuentes (dpi, quality, workers, keep-pdf, invert, etc.) |
-| `--max-retries`   | `3`         | Número máximo de reintentos para PDFs que fallen por error transitorio |
+| `--max-retries`   | `3`         | Reintentos para errores transitorios de E/S (intentos totales = N + 1); los errores permanentes no se reintentan |
+
+Las opciones booleanas configurables desde TOML siguen la precedencia
+**CLI explícito > TOML > default**: `--foo` lo activa, `--no-foo` lo
+desactiva (aunque el TOML diga `true`) y combinar `--foo --no-foo` es una
+configuración contradictoria que aborta con error. Las claves desconocidas
+en el TOML se rechazan con un error de parseo explícito (se informa por
+stderr y se continúa con los defaults).
 
 ## Comportamiento de los datos
 
@@ -223,8 +237,24 @@ Se aplican los filtros en este orden sobre cada página renderizada:
   informan en stderr en lugar de descartarse.
 - El proceso termina con código de salida distinto de cero si hubo errores de
   conversión o de recorrido.
-| `--invert-pages`  | —           | Páginas específicas a invertir (1-indexed, separadas por coma, ej: `1,3,5`) |
-| `--invert-threshold`| `0.0`     | Umbral de brillo (0.0–1.0): solo invierte si la luminancia promedio supera este valor |
+
+## Reintentos y clasificación de errores
+
+Cada PDF se procesa con una política de reintentos acotada (`--max-retries`,
+default 3; los intentos totales son N + 1). Solo se reintentan los errores
+**recuperables** (fallos transitorios de E/S: archivos en uso, montajes de
+red, bloqueos temporales), con un backoff corto entre intentos (50 ms por
+intento, tope 200 ms). Los errores **permanentes** no se repiten porque son
+deterministas para la misma entrada:
+
+- configuración inválida o contradictoria;
+- archivo que no es un PDF (magic bytes) o PDF dañado/no interpretable;
+- PDF protegido/cifrado no soportado;
+- fallos de escritura del CBZ (ZIP) o de codificación JPEG.
+
+Cada reintento se informa por stderr indicando el intento actual, el total y
+el error; si todos los intentos fallan, `errores.log` conserva la cadena
+completa del último error.
 
 ## Licencia
 

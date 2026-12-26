@@ -1,21 +1,20 @@
 //! Apertura e interpretación/renderizado Hayro de PDFs.
 
-use anyhow::{Context, Result};
 use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::page::Page;
-use hayro::hayro_syntax::{DecryptionError, Pdf};
+use hayro::hayro_syntax::{DecryptionError, LoadPdfError, Pdf};
 use hayro::{render, PixmapSettings, RenderCache, RenderSettings};
 use image::codecs::jpeg::JpegEncoder;
 use image::ExtendedColorType;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
-use std::collections::HashSet;
-use std::error::Error;
 use std::fs;
 use std::io::Cursor;
 use std::path::Path;
 use hayro::vello_cpu::color::palette::css::WHITE;
 
+use crate::config::ConversionSettings;
+use crate::error::{AppError, ErrorKind, Result};
 use crate::image::filters::{
     adjust_brightness_contrast_gamma, binarize, invert_colors_preserving_range,
     meets_threshold, to_grayscale,
@@ -29,15 +28,7 @@ fn render_page<'a>(
     interpreter_settings: &InterpreterSettings,
     render_settings: &RenderSettings,
     pixmap_settings: &PixmapSettings,
-    quality: u8,
-    invert: bool,
-    invert_pages: &HashSet<usize>,
-    invert_threshold: f32,
-    grayscale: bool,
-    threshold: Option<u8>,
-    brightness: f32,
-    contrast: f32,
-    gamma: f32,
+    conversion: &ConversionSettings,
     progress: Option<&ProgressBar>,
 ) -> Result<(String, Vec<u8>)> {
     let pixmap = render(
@@ -54,34 +45,47 @@ fn render_page<'a>(
         .collect();
 
     // Filtros de calidad de imagen (aplicados antes de la inversión).
-    if grayscale {
+    let filters = &conversion.filters;
+    if filters.grayscale {
         to_grayscale(&mut rgb);
     }
-    if brightness != 0.0 || contrast != 1.0 || gamma != 1.0 {
-        adjust_brightness_contrast_gamma(&mut rgb, brightness, contrast, gamma);
+    if filters.brightness != 0.0 || filters.contrast != 1.0 || filters.gamma != 1.0 {
+        adjust_brightness_contrast_gamma(
+            &mut rgb,
+            filters.brightness,
+            filters.contrast,
+            filters.gamma,
+        );
     }
-    if let Some(t) = threshold {
+    if let Some(t) = filters.threshold {
         binarize(&mut rgb, t);
     }
 
+    let inversion = &conversion.inversion;
     let page_number = index + 1;
-    let should_invert = invert
-        && (invert_pages.is_empty() || invert_pages.contains(&page_number))
-        && meets_threshold(&rgb, invert_threshold);
+    let should_invert = inversion.enabled
+        && (inversion.pages.is_empty() || inversion.pages.contains(&page_number))
+        && meets_threshold(&rgb, inversion.luminance_threshold);
 
     if should_invert {
         rgb = invert_colors_preserving_range(&rgb, pixmap.width() as u32, pixmap.height() as u32);
     }
 
     let mut jpeg = Cursor::new(Vec::new());
-    JpegEncoder::new_with_quality(&mut jpeg, quality)
+    JpegEncoder::new_with_quality(&mut jpeg, conversion.quality)
         .encode(
             &rgb,
             pixmap.width() as u32,
             pixmap.height() as u32,
             ExtendedColorType::Rgb8,
         )
-        .with_context(|| format!("Codificar página {}", index + 1))?;
+        .map_err(|e| {
+            AppError::with_source(
+                ErrorKind::Encoding,
+                e,
+                format!("Codificar página {}", index + 1),
+            )
+        })?;
 
     if let Some(pb) = progress {
         pb.inc(1);
@@ -93,35 +97,37 @@ fn render_page<'a>(
 /// Renderiza todas las páginas de un PDF a imágenes JPEG en memoria.
 pub fn render_pdf_to_images(
     pdf_path: &Path,
-    dpi: u32,
-    quality: u8,
-    invert: bool,
-    invert_pages: &HashSet<usize>,
-    invert_threshold: f32,
-    grayscale: bool,
-    threshold: Option<u8>,
-    brightness: f32,
-    contrast: f32,
-    gamma: f32,
+    conversion: &ConversionSettings,
     parallel: bool,
     progress: &MultiProgress,
 ) -> Result<Vec<(String, Vec<u8>)>> {
-    let data = fs::read(pdf_path).with_context(|| format!("Leer {}", pdf_path.display()))?;
+    let data = fs::read(pdf_path).map_err(|e| {
+        AppError::with_source(
+            ErrorKind::Io,
+            e,
+            format!("Leer {}", pdf_path.display()),
+        )
+    })?;
     let pdf = match Pdf::new(data) {
         Ok(pdf) => pdf,
+        // detectar PDFs protegidos/cifrados y reportarlo.
+        Err(LoadPdfError::Decryption(dec_error)) => {
+            return Err(AppError::with_source(
+                ErrorKind::Pdf,
+                dec_error,
+                format!(
+                    "Abrir {}: PDF protegido/cifrado ({}): se omite este archivo.",
+                    pdf_path.display(),
+                    encryption_reason(dec_error)
+                ),
+            ));
+        }
         Err(e) => {
-            // detectar PDFs protegidos/cifrados y reportarlo.
-            let dec_error = e
-                .source()
-                .and_then(|source| source.downcast_ref::<DecryptionError>().copied());
-            if let Some(error) = dec_error {
-                return Err(anyhow::anyhow!(
-                    "PDF protegido/cifrado ({}): se omite este archivo.",
-                    encryption_reason(error)
-                ))
-                .with_context(|| format!("Abrir {}", pdf_path.display()));
-            }
-            return Err(e).with_context(|| format!("Abrir {}", pdf_path.display()));
+            return Err(AppError::with_source(
+                ErrorKind::Pdf,
+                e,
+                format!("Abrir {} (PDF inválido o dañado)", pdf_path.display()),
+            ));
         }
     };
     let pages = pdf.pages();
@@ -148,7 +154,7 @@ pub fn render_pdf_to_images(
 
     let interpreter_settings = InterpreterSettings::default();
     let render_settings = RenderSettings::default();
-    let scale = dpi as f32 / 72.0;
+    let scale = conversion.dpi as f32 / 72.0;
     let pixmap_settings = PixmapSettings {
         x_scale: scale,
         y_scale: scale,
@@ -168,15 +174,7 @@ pub fn render_pdf_to_images(
                     &interpreter_settings,
                     &render_settings,
                     &pixmap_settings,
-                    quality,
-                    invert,
-                    invert_pages,
-                    invert_threshold,
-                    grayscale,
-                    threshold,
-                    brightness,
-                    contrast,
-                    gamma,
+                    conversion,
                     Some(&page_bar),
                 )
             })
@@ -198,15 +196,7 @@ pub fn render_pdf_to_images(
                     &interpreter_settings,
                     &render_settings,
                     &pixmap_settings,
-                    quality,
-                    invert,
-                    invert_pages,
-                    invert_threshold,
-                    grayscale,
-                    threshold,
-                    brightness,
-                    contrast,
-                    gamma,
+                    conversion,
                     Some(&page_bar),
                 )
             })

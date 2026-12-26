@@ -430,90 +430,189 @@ necesario mediante re-exports en `lib.rs`.
 
 ## Fase 4: configuración efectiva, tipos y errores
 
-### 4.1 Separar fuentes de configuración
+> **Estado: IMPLEMENTADA.** Los cinco puntos se implementaron en
+> `src/config.rs`, `src/cli.rs`, `src/error.rs`, `src/conversion/`,
+> `src/discovery.rs` y `src/lib.rs`; los tests unitarios de `src/lib.rs` y
+> los de proceso (`tests/cli.rs`, `tests/conversion.rs`) cubren la nueva
+> semántica; el `readme.md` documenta la sintaxis y la semántica de
+> reintentos.
 
-Usar tipos distintos para:
+### 4.1 Separar fuentes de configuración — HECHO
 
-- argumentos CLI (`CliArgs`);
-- configuración parcial deserializada (`ConfigFile`);
-- configuración final (`Settings`).
+Las tres fuentes ya estaban separadas por tipos y quedan consolidadas y
+completadas en `src/config.rs` y `src/cli.rs`:
 
-La configuración final debe contener valores resueltos, sin `Option` para
-parámetros que ya tienen defaults.
+- `cli::Args`: argumentos de CLI (cualquier campo puede estar ausente);
+- `config::Config`: configuración parcial deserializada de `cbzforge.toml`,
+  todos sus campos `Option`;
+- `config::EffectiveSettings`: configuración final con valores ya resueltos
+  por precedencia CLI > TOML > defaults.
 
-### 4.2 Modelar opciones relacionadas
+Los parámetros que tienen default (`dpi`, `quality`, `workers`,
+`max_retries`, `brightness`, `contrast`, `gamma`, `invert_threshold`) son
+valores planos en la configuración final, sin `Option`. La única excepción
+conservada es la binarización (`threshold`): su estado "desactivado" no
+puede representarse con ningún valor de 0-255, de modo que `None` significa
+"apagado" y queda documentado como tal.
 
-Agrupar opciones para evitar funciones con largas listas de parámetros:
+Endurecimiento anunciado en 2.2: `Config` ahora usa `deny_unknown_fields`.
+Las claves desconocidas del TOML ya no se ignoran en silencio: un typo
+produce un error de parseo explícito (que, según la política vigente de
+configuración ilegible, se informa por stderr y se continúa con los
+defaults). El test `load_config_rejects_unknown_keys` fija el nuevo
+comportamiento.
 
-```rust
-struct ConversionSettings {
-    dpi: u32,
-    quality: u8,
-    filters: ImageFilters,
-    inversion: InversionSettings,
-}
+### 4.2 Modelar opciones relacionadas — HECHO
 
-struct RuntimeSettings {
-    workers: usize,
-    max_retries: usize,
-    force: bool,
-    keep_pdf: bool,
-}
-```
+Las listas largas de parámetros se agruparon en structs con significado
+(`src/config.rs`):
 
-Usar los nombres y visibilidad definitivos que mejor encajen con el código;
-esto ilustra el principio, no impone una API.
+- `ImageFilters`: `grayscale`, `threshold`, `brightness`, `contrast`,
+  `gamma`;
+- `InversionSettings`: `enabled`, `pages` (HashSet 1-indexed, vacío = todas),
+  `luminance_threshold`;
+- `ConversionSettings`: `dpi`, `quality`, `filters`, `inversion`;
+- `RuntimeSettings`: `workers`, `max_retries`, `force`, `delete_pdf`,
+  `keep_pdf` (este último obsoleto/no-op, conservado solo para detectar
+  contradicciones).
 
-### 4.3 Corregir la precedencia de booleanos
+`EffectiveSettings` contiene `conversion` y `runtime`. Las funciones de alto
+nivel reciben los structs en lugar de listas largas:
 
-Un `bool` de Clap con default `false` no permite distinguir “omitido” de
-“seleccionado como false”. Para opciones configurables desde TOML, adoptar
-presencia explícita, por ejemplo `Option<bool>` o una acción de CLI que permita
-`--foo` y `--no-foo`.
+- `pdf_to_cbz`: de 18 parámetros a 6 (`pdf_path`, `output_dir`,
+  `&ConversionSettings`, `&RuntimeSettings`, `dpi_override`, `progress`);
+- `render_pdf_to_images`: de 13 parámetros a 4 (`pdf_path`,
+  `&ConversionSettings`, `parallel`, `progress`);
+- `render_page` recibe `&ConversionSettings` en lugar de 9 valores sueltos;
+- `validate_settings`: de 8 valores posicionales a un único
+  `&EffectiveSettings`.
 
-Así la precedencia puede ser realmente:
+El DPI por archivo (`--dpi-config`) sigue siendo un parámetro aparte de
+`pdf_to_cbz` porque es una sobrescritura por PDF, no parte de la
+configuración del lote.
+
+Nota técnica: `hayro::render()` en la versión 0.10 es infalible (devuelve
+`Pixmap` directamente, sin `Result`), así que la categoría "renderizado
+fallido" de 4.4 no tiene punto de producción en la arquitectura actual: un
+problema de renderizado se manifestaría como pánico, no como error
+capturable. Las categorías implementadas cubren el resto de la lista.
+
+### 4.3 Corregir la precedencia de booleanos — HECHO
+
+Las cuatro opciones booleanas configurables desde TOML
+(`keep-pdf`, `delete-pdf`, `invert`, `grayscale`) aceptan ahora presencia
+explícita en ambos sentidos de la CLI, con flags nuevos aditivos (la
+sintaxis anterior no cambia):
+
+- `--no-keep-pdf`, `--no-delete-pdf`, `--no-invert`, `--no-grayscale`.
+
+La resolución (`resolve_flag` en `config.rs`) aplica la precedencia completa:
 
 ```text
-CLI explícito > TOML > default
+CLI explícito (--foo) > CLI explícito (--no-foo) > TOML > default
 ```
 
-No alterar silenciosamente flags actuales; documentar aliases o transición si
-se cambia la sintaxis.
+Combinar `--foo` con `--no-foo` es una configuración contradictoria y aborta
+con error en lugar de elegir arbitrariamente; lo mismo ocurre con
+`keep-pdf` + `delete-pdf` (ahora detectada también cuando `keep-pdf` viene
+del TOML y `delete-pdf` de la CLI, y cancelable con `--no-keep-pdf`). La
+chequería de contradicciones se movió de `run()` a `resolve_settings`, que
+pasa a devolver `Result<EffectiveSettings>`.
 
-### 4.4 Diferenciar errores recuperables y fatales
+Tests: `resolve_no_flags_override_toml_booleans`,
+`resolve_contradictory_flags_are_errors` (unitarios) y
+`contradictory_invert_and_no_invert_exit_one`,
+`contradictory_grayscale_and_no_grayscale_exit_one` (de proceso), más los
+tests de integración que verifican el efecto real en los píxeles del CBZ
+(`toml_invert_can_be_disabled_with_no_invert`,
+`toml_grayscale_can_be_disabled_with_no_grayscale`,
+`toml_delete_pdf_can_be_disabled_with_no_delete_pdf`).
 
-Introducir errores tipados donde el programa toma decisiones distintas:
+### 4.4 Diferenciar errores recuperables y fatales — HECHO
 
-- PDF inválido;
-- PDF protegido/no soportado;
-- error de lectura;
-- renderizado fallido;
-- error de codificación;
-- error de ZIP;
-- error al eliminar o renombrar;
-- configuración inválida.
+`src/error.rs` existía como esqueleto sin usar (código muerto desde la
+Fase 3); ahora es el sistema de errores real del programa. `ErrorKind`
+amplía las categorías anteriores (`Encoding` añadida) y cada fallo se
+clasifica en el punto donde se toma la decisión:
 
-`anyhow` puede seguir usándose para añadir contexto en los límites de la
-aplicación. No descartar la cadena de errores al generar el reporte.
+- `Config`: configuración inválida o contradictoria (CLI/TOML);
+- `Pdf`: PDF inválido/dañado, protegido o con cifrado no soportado
+  (`LoadPdfError::Decryption` se detecta por match directo y se reporta con
+  el motivo concreto);
+- `Encoding`: fallo al codificar una página como JPEG;
+- `Archive`: fallo al escribir el CBZ (ZIP) o al publicarlo con rename;
+- `Io`: errores de lectura/escritura/eliminación/renombrado de archivos;
+- `Collision`: colisión de nombres de salida;
+- `Transient`: marcador explícito de error reintentable.
 
-### 4.5 Reintentar solo fallos recuperables
+`AppError` conserva el contexto legible (`Display`) y la cadena subyacente
+en `source: Option<anyhow::Error>`; `anyhow` sigue usándose como portador de
+contexto en los límites. `AppError::full_message()` reconstruye la cadena
+completa (contexto + cada causa encadenada) y es lo que ahora se escribe en
+stderr y en `errores.log`: el reporte ya no descarta la cadena (antes se
+perdía con `to_string()`).
 
-Clasificar qué errores se pueden reintentar. No repetir errores deterministas
-como configuración inválida, archivo no PDF o cifrado no soportado.
+Los módulos `discovery`, `conversion::pdf`, `conversion::archive` y
+`conversion::pipeline` devuelven `crate::error::Result<T>` (AppError) en
+lugar de `anyhow::Result`; `run()` mantiene `anyhow::Result<i32>` como
+frontera del proceso y `exit_code()` sigue mapeando errores inesperados a
+código 2. Los códigos de salida por categoría (`ErrorKind::exit_code`)
+siguen siendo todos 1: su diferenciación fina corresponde a la Fase 6.1.
 
-Para errores transitorios:
+### 4.5 Reintentar solo fallos recuperables — HECHO
 
-- definir número total de intentos sin ambigüedad;
-- aplicar backoff acotado si la causa lo justifica;
-- informar intento actual y error;
-- preservar el error final completo.
+El bucle de reintentos de `pdf_to_cbz` se sustituyó por `retry_operation`
+(`src/conversion/pipeline.rs`), con la política explícita:
+
+- **total de intentos sin ambigüedad**: `max_retries + 1`
+  (`--max-retries` es reintentos, no intentos);
+- **solo se reintentan errores recuperables** (`ErrorKind::is_retryable`):
+  `Io` (estado transitorio del sistema de archivos: archivos en uso,
+  montajes de red, bloqueos) y `Transient`. No se repiten los deterministas
+  `Config`, `Pdf`, `Encoding`, `Archive` ni `Collision`;
+- **backoff acotado**: 50 ms por intento con tope de 200 ms
+  (`retry_backoff`);
+- **informe por reintento**: `on_retry(intento_actual, total, error)`
+  informa el intento actual, el total y el error concreto (antes no se
+  mostraba la causa);
+- **preservación del error final**: si todos los intentos fallan se
+  devuelve intacto el último error, con su cadena completa hasta el
+  reporte.
+
+Además se corrigió un fallo de diseño del bucle anterior: la eliminación del
+original (`--delete-pdf`) ahora ocurre **fuera** del bucle de reintentos,
+después de publicar el CBZ final. Antes, un fallo al eliminar reintentaba la
+conversión completa, que choca con el propio CBZ ya publicado ("ya existe")
+y terminaba silenciando el error; ahora el fallo de borrado se reporta como
+error permanente con el CBZ ya publicado.
+
+**Cambio de comportamiento documentado**: un PDF que pasa los magic bytes
+pero no parsea (dañado/truncado) ya **no** se reintenta: es un error
+permanente determinista. El test de integración se actualizó en consecuencia
+(`truncated_pdf_fails_without_retrying_permanent_error`, que verifica que no
+hay mensajes de reintento ni con `--max-retries 3`). El mecanismo de
+reintentos queda cubierto por tests unitarios de `retry_operation` con
+fallos transitorios sintéticos (éxito tras reintentos, agotamiento con
+preservación del error final, `max_retries = 0` de intento único y no
+reintento de errores permanentes).
 
 ### Criterios de aceptación
 
-- Existe una sola configuración efectiva validada antes del trabajo.
-- La precedencia y los booleanos están cubiertos por tests.
-- Las funciones de alto nivel reciben structs con significado.
-- Los reintentos no repiten errores permanentes.
+- [x] Existe una sola configuración efectiva validada antes del trabajo:
+      `EffectiveSettings` se resuelve una vez (`resolve_settings`) y se
+      valida (`validate_settings(&EffectiveSettings)`) antes de crear
+      directorios o procesar archivos.
+- [x] La precedencia y los booleanos están cubiertos por tests: unitarios
+      (`resolve_*`, incluida la negación explícita y las contradicciones) y
+      de proceso (`--no-*`, contradicciones, efecto verificado en píxeles
+      del CBZ generado).
+- [x] Las funciones de alto nivel reciben structs con significado:
+      `pdf_to_cbz`, `render_pdf_to_images`, `render_page` y
+      `validate_settings` reciben `&ConversionSettings` /
+      `&RuntimeSettings` / `&EffectiveSettings`.
+- [x] Los reintentos no repiten errores permanentes: clasificación por
+      `ErrorKind::is_retryable`, tests unitarios de la política y test de
+      integración que confirma que un PDF dañado no se reintenta.
 
 ---
 
@@ -906,8 +1005,11 @@ clara que un script multiplataforma complejo.
 - [x] No se publican archivos CBZ parciales. (Fase 1)
 - [x] Colisiones y errores de filesystem son explícitos. (Fase 1)
 - [x] La configuración efectiva se valida antes de procesar. (Fase 1)
-- [x] La precedencia CLI/TOML/default está probada. (Fase 2.2; la
-      sobrescritura bidireccional de booleanos queda para la Fase 4.3)
+- [x] La precedencia CLI/TOML/default está probada, incluida la
+      sobrescritura bidireccional de booleanos (`--no-*`). (Fase 2.2; Fase 4.3)
+- [x] Los errores son tipados y los reintentos solo repiten fallos
+      recuperables; la cadena de errores se conserva en el reporte.
+      (Fase 4.4-4.5)
 - [x] Los filtros principales tienen tests de casos límite. (Fase 2.1)
 - [x] La integración verifica el contenido de un CBZ real. (Fase 2.3)
 - [ ] La CLI comunica estados y errores mediante exit codes.

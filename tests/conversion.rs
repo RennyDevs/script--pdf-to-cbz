@@ -9,6 +9,7 @@
 mod common;
 
 use common::{build_pdf, run, temp_dir};
+use image::GenericImageView;
 use std::fs;
 use std::io::Read;
 use std::path::Path;
@@ -130,26 +131,33 @@ fn invalid_pdf_fails_without_touching_original() {
 }
 
 #[test]
-fn truncated_pdf_fails_and_reports_retries() {
+fn truncated_pdf_fails_without_retrying_permanent_error() {
     let dir = temp_dir("truncated");
     let pdf = dir.join("roto.pdf");
-    // Pasa la comprobación de magic bytes pero no es un PDF parseable.
+    // Pasa la comprobación de magic bytes pero no es un PDF parseable:
+    // un error permanente (el mismo fallo se repetiría en cada intento).
     fs::write(&pdf, b"%PDF-1.4\nestructura rotita que no parsea").unwrap();
 
     let out = dir.join("salida");
 
-    // Con reintentos, cada intento fallido se informa.
-    let res = run(&dir, &[pdf.to_str().unwrap(), out.to_str().unwrap(), "--max-retries", "1"]);
+    // Aunque --max-retries sea mayor que 0, un error permanente no se
+    // reintenta: hay un único intento y ningún mensaje de reintento.
+    let res = run(
+        &dir,
+        &[pdf.to_str().unwrap(), out.to_str().unwrap(), "--max-retries", "3"],
+    );
     assert_eq!(res.code, Some(1));
-    assert!(res.stderr.contains("reintentando"), "stderr: {}", res.stderr);
+    assert!(
+        !res.stderr.contains("reintentando"),
+        "un PDF dañado es un error permanente: stderr: {}",
+        res.stderr
+    );
     assert!(!out.join("roto.cbz").exists());
     assert!(pdf.exists(), "el original se preserva");
 
-    // Con --max-retries 0 hay un único intento y ningún mensaje de reintento.
-    let out2 = dir.join("salida2");
-    let res = run(&dir, &[pdf.to_str().unwrap(), out2.to_str().unwrap(), "--max-retries", "0"]);
-    assert_eq!(res.code, Some(1));
-    assert!(!res.stderr.contains("reintentando"), "stderr: {}", res.stderr);
+    // El error se reporta en errores.log con su cadena completa.
+    let log = fs::read_to_string(out.join("errores.log")).expect("errores.log existe");
+    assert!(log.contains("roto.pdf"), "log: {}", log);
     fs::remove_dir_all(&dir).ok();
 }
 
@@ -307,5 +315,107 @@ fn invalid_dpi_config_warns_and_continues_with_defaults() {
         res.stderr
     );
     assert!(out.join("unico.cbz").exists());
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// Abre el CBZ, decodifica su primera entrada y devuelve el RGB del píxel
+/// central. Los fixtures son imágenes uniformes, así que el centro es
+/// representativo de toda la página.
+fn center_rgb(cbz: &Path) -> (u8, u8, u8) {
+    let entries = read_cbz_entries(cbz);
+    let img = assert_jpeg(&entries[0].1);
+    let pixel = img.get_pixel(img.width() / 2, img.height() / 2);
+    (pixel[0], pixel[1], pixel[2])
+}
+
+#[test]
+fn toml_invert_can_be_disabled_with_no_invert() {
+    let dir = temp_dir("no-invert");
+    fs::write(dir.join("cbzforge.toml"), "invert = true\nworkers = 1\n").unwrap();
+    let pdf = dir.join("rectangulo.pdf");
+    // Rectángulo negro de 160x160 pt sobre página blanca: los canales tienen
+    // contraste (0 y 255), que es lo que permite invertir conservando el
+    // rango. El píxel central cae dentro del rectángulo.
+    fs::write(&pdf, build_pdf(1, Some((0, 0, 0)))).unwrap();
+
+    // Sin negación: el invert del TOML surte efecto (negro -> blanco).
+    let out = dir.join("salida-invert");
+    let res = run(&dir, &[pdf.to_str().unwrap(), out.to_str().unwrap()]);
+    assert_eq!(res.code, Some(0), "stderr: {}", res.stderr);
+    let (r, g, b) = center_rgb(&out.join("rectangulo.cbz"));
+    assert!(
+        r > 192 && g > 192 && b > 192,
+        "con invert=true el rectángulo debe quedar claro, rgb=({r},{g},{b})"
+    );
+
+    // Con --no-invert: la negación explícita de la CLI anula el TOML y el
+    // rectángulo se conserva negro.
+    let out2 = dir.join("salida-sin-invert");
+    let res = run(
+        &dir,
+        &[pdf.to_str().unwrap(), out2.to_str().unwrap(), "--no-invert"],
+    );
+    assert_eq!(res.code, Some(0), "stderr: {}", res.stderr);
+    let (r, g, b) = center_rgb(&out2.join("rectangulo.cbz"));
+    assert!(
+        r < 64 && g < 64 && b < 64,
+        "con --no-invert el rectángulo debe seguir oscuro, rgb=({r},{g},{b})"
+    );
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn toml_grayscale_can_be_disabled_with_no_grayscale() {
+    let dir = temp_dir("no-grayscale");
+    fs::write(dir.join("cbzforge.toml"), "grayscale = true\nworkers = 1\n").unwrap();
+    let pdf = dir.join("roja.pdf");
+    // Página roja: con grayscale debe quedar gris (R=G=B); sin él, roja.
+    fs::write(&pdf, build_pdf(1, Some((255, 0, 0)))).unwrap();
+
+    // Sin negación: el grayscale del TOML desatura la página.
+    let out = dir.join("salida-gris");
+    let res = run(&dir, &[pdf.to_str().unwrap(), out.to_str().unwrap()]);
+    assert_eq!(res.code, Some(0), "stderr: {}", res.stderr);
+    let (r, g, b) = center_rgb(&out.join("roja.cbz"));
+    assert!(
+        r.abs_diff(g) <= 8 && g.abs_diff(b) <= 8,
+        "con grayscale=true la página debe ser gris, rgb=({r},{g},{b})"
+    );
+
+    // Con --no-grayscale: la CLI anula el TOML y el color se conserva.
+    let out2 = dir.join("salida-color");
+    let res = run(
+        &dir,
+        &[pdf.to_str().unwrap(), out2.to_str().unwrap(), "--no-grayscale"],
+    );
+    assert_eq!(res.code, Some(0), "stderr: {}", res.stderr);
+    let (r, g, b) = center_rgb(&out2.join("roja.cbz"));
+    assert!(
+        r > 200 && g < 60 && b < 60,
+        "con --no-grayscale la página debe seguir roja, rgb=({r},{g},{b})"
+    );
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn toml_delete_pdf_can_be_disabled_with_no_delete_pdf() {
+    let dir = temp_dir("no-delete");
+    fs::write(dir.join("cbzforge.toml"), "delete-pdf = true\nworkers = 1\n").unwrap();
+    let pdf = dir.join("unico.pdf");
+    fs::write(&pdf, build_pdf(1, None)).unwrap();
+
+    // delete-pdf = true en TOML eliminaría el original; --no-delete-pdf es
+    // el permiso explícito en sentido contrario y lo conserva.
+    let out = dir.join("salida");
+    let res = run(
+        &dir,
+        &[pdf.to_str().unwrap(), out.to_str().unwrap(), "--no-delete-pdf"],
+    );
+    assert_eq!(res.code, Some(0), "stderr: {}", res.stderr);
+    assert!(out.join("unico.cbz").exists());
+    assert!(
+        pdf.exists(),
+        "--no-delete-pdf anula delete-pdf=true del TOML"
+    );
     fs::remove_dir_all(&dir).ok();
 }
