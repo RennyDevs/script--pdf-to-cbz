@@ -284,8 +284,16 @@ fn to_grayscale(rgb: &mut [u8]) {
 ///
 /// - `brightness`: desplazamiento aditivo en porcentaje (-100..=100).
 /// - `contrast`: factor de contraste alrededor del punto medio 0.5 (1.0 = sin cambio).
-/// - `gamma`: corrección gamma (1.0 = sin cambio; <1 aclara, >1 oscurece).
+/// - `gamma`: corrección gamma (1.0 = sin cambio; >1 aclara medios tonos,
+///   <1 los oscurece; se aplica como `v^(1/gamma)`).
 fn adjust_brightness_contrast_gamma(rgb: &mut [u8], brightness: f32, contrast: f32, gamma: f32) {
+    // Parámetros neutros: contrato exacto de identidad. Sin esta guarda, la
+    // aritmética f32 de la LUT ((v - 0.5) * contraste + 0.5) puede introducir
+    // deriva de ±1 en algunos niveles según la plataforma.
+    if brightness == 0.0 && contrast == 1.0 && gamma == 1.0 {
+        return;
+    }
+
     let mut lut = [0u8; 256];
     for i in 0..=255u8 {
         let mut v = i as f32 / 255.0;
@@ -388,7 +396,7 @@ fn parse_dpi_config(path: &Path) -> Result<HashMap<String, u32>> {
 ///
 /// Los valores del archivo de configuración pueden ser sobrescritos por los
 /// argumentos de línea de comandos.
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Deserialize, Default, PartialEq)]
 struct Config {
     dpi: Option<u32>,
     quality: Option<u8>,
@@ -520,7 +528,7 @@ struct Args {
     #[arg(long = "contrast")]
     contrast: Option<f32>,
 
-    /// Corrección gamma (1.0 = sin cambio; <1 aclara, >1 oscurece).
+    /// Corrección gamma (1.0 = sin cambio; >1 aclara medios tonos, <1 los oscurece).
     #[arg(long = "gamma")]
     gamma: Option<f32>,
 
@@ -537,6 +545,133 @@ struct Args {
     /// Número máximo de reintentos para un PDF que falle por error transitorio.
     #[arg(long = "max-retries")]
     max_retries: Option<usize>,
+}
+
+impl Default for Args {
+    /// Valores "sin especificar" para construir argumentos en tests.
+    /// `config` refleja el default real de Clap (`cbzforge.toml`).
+    fn default() -> Self {
+        Args {
+            input: None,
+            output: None,
+            dpi: None,
+            quality: None,
+            workers: None,
+            force: false,
+            keep_pdf: false,
+            delete_pdf: false,
+            invert: false,
+            invert_pages: Vec::new(),
+            invert_threshold: None,
+            grayscale: false,
+            threshold: None,
+            brightness: None,
+            contrast: None,
+            gamma: None,
+            dpi_config: None,
+            config: PathBuf::from("cbzforge.toml"),
+            max_retries: None,
+        }
+    }
+}
+
+/// Configuración efectiva con los valores ya resueltos (CLI > TOML > defaults).
+///
+/// Se separa de `Args` y de `Config` para que la precedencia pueda probarse
+/// sin ejecutar el binario. La validación de rangos ocurre después, sobre los
+/// valores de esta estructura, en `validate_settings`.
+#[derive(Debug, PartialEq)]
+struct EffectiveSettings {
+    dpi: u32,
+    quality: u8,
+    workers: usize,
+    keep_pdf: bool,
+    delete_pdf: bool,
+    invert: bool,
+    invert_pages: Vec<usize>,
+    invert_threshold: f32,
+    grayscale: bool,
+    threshold: Option<u8>,
+    brightness: f32,
+    contrast: f32,
+    gamma: f32,
+    max_retries: usize,
+}
+
+/// Resuelve la configuración efectiva aplicando la precedencia
+/// CLI > TOML > defaults.
+///
+/// Nota sobre booleanos: los flags de Clap con acción SetTrue solo pueden
+/// activarse desde la CLI; un flag ausente no desactiva un valor del TOML.
+/// La corrección completa (presencia explícita en ambas direcciones);
+// los tests documentan la semántica actual.
+fn resolve_settings(args: &Args, config: Option<&Config>) -> EffectiveSettings {
+    let dpi = args
+        .dpi
+        .or_else(|| config.and_then(|c| c.dpi))
+        .unwrap_or(200);
+    let quality = args
+        .quality
+        .or_else(|| config.and_then(|c| c.quality))
+        .unwrap_or(90);
+    let workers = args
+        .workers
+        .or_else(|| config.and_then(|c| c.workers))
+        .unwrap_or(4);
+    let keep_pdf =
+        args.keep_pdf || config.map(|c| c.keep_pdf.unwrap_or(false)).unwrap_or(false);
+    let delete_pdf = args.delete_pdf
+        || config
+            .map(|c| c.delete_pdf.unwrap_or(false))
+            .unwrap_or(false);
+    let invert = args.invert || config.map(|c| c.invert.unwrap_or(false)).unwrap_or(false);
+    let invert_pages = if !args.invert_pages.is_empty() {
+        args.invert_pages.clone()
+    } else {
+        config
+            .and_then(|c| c.invert_pages.clone())
+            .unwrap_or_default()
+    };
+    let invert_threshold = args
+        .invert_threshold
+        .or_else(|| config.and_then(|c| c.invert_threshold))
+        .unwrap_or(0.0);
+    let grayscale =
+        args.grayscale || config.map(|c| c.grayscale.unwrap_or(false)).unwrap_or(false);
+    let threshold = args.threshold.or_else(|| config.and_then(|c| c.threshold));
+    let brightness = args
+        .brightness
+        .or_else(|| config.and_then(|c| c.brightness))
+        .unwrap_or(0.0);
+    let contrast = args
+        .contrast
+        .or_else(|| config.and_then(|c| c.contrast))
+        .unwrap_or(1.0);
+    let gamma = args
+        .gamma
+        .or_else(|| config.and_then(|c| c.gamma))
+        .unwrap_or(1.0);
+    let max_retries = args
+        .max_retries
+        .or_else(|| config.and_then(|c| c.max_retries))
+        .unwrap_or(3);
+
+    EffectiveSettings {
+        dpi,
+        quality,
+        workers,
+        keep_pdf,
+        delete_pdf,
+        invert,
+        invert_pages,
+        invert_threshold,
+        grayscale,
+        threshold,
+        brightness,
+        contrast,
+        gamma,
+        max_retries,
+    }
 }
 
 /// Enumera los PDFs de forma determinista (orden estable por ruta).
@@ -870,75 +1005,29 @@ fn main() {
         None
     });
 
-    // Resolución de valores: CLI > config TOML > valor por defecto hardcodeado.
-    let dpi = args
-        .dpi
-        .or(config.as_ref().and_then(|c| c.dpi))
-        .unwrap_or(200);
-    let quality = args
-        .quality
-        .or(config.as_ref().and_then(|c| c.quality))
-        .unwrap_or(90);
-    let workers = args
-        .workers
-        .or(config.as_ref().and_then(|c| c.workers))
-        .unwrap_or(4);
-    let keep_pdf = args.keep_pdf || config.as_ref().and_then(|c| c.keep_pdf).unwrap_or(false);
-    let delete_pdf = args.delete_pdf || config.as_ref().and_then(|c| c.delete_pdf).unwrap_or(false);
+    // Resolución de valores efectivos: CLI > config TOML > valor por defecto.
+    let settings = resolve_settings(&args, config.as_ref());
 
     // Política destructiva: los PDFs se conservan por defecto; la eliminación
     // requiere permiso explícito (--delete-pdf). keep-pdf es obsoleto (no-op),
     // pero combinarlo con delete-pdf es una contradicción que debe fallar.
-    if keep_pdf && delete_pdf {
+    if settings.keep_pdf && settings.delete_pdf {
         eprintln!("❌ Configuración contradictoria: keep-pdf y delete-pdf no pueden combinarse.");
         std::process::exit(1);
     }
-
-    let invert = args.invert || config.as_ref().and_then(|c| c.invert).unwrap_or(false);
-    let invert_pages = if !args.invert_pages.is_empty() {
-        args.invert_pages.clone()
-    } else {
-        config
-            .as_ref()
-            .and_then(|c| c.invert_pages.clone())
-            .unwrap_or_default()
-    };
-    let invert_threshold = args
-        .invert_threshold
-        .or(config.as_ref().and_then(|c| c.invert_threshold))
-        .unwrap_or(0.0);
-    let grayscale = args.grayscale || config.as_ref().and_then(|c| c.grayscale).unwrap_or(false);
-    let threshold = args.threshold.or(config.as_ref().and_then(|c| c.threshold));
-    let brightness = args
-        .brightness
-        .or(config.as_ref().and_then(|c| c.brightness))
-        .unwrap_or(0.0);
-    let contrast = args
-        .contrast
-        .or(config.as_ref().and_then(|c| c.contrast))
-        .unwrap_or(1.0);
-    let gamma = args
-        .gamma
-        .or(config.as_ref().and_then(|c| c.gamma))
-        .unwrap_or(1.0);
-
-    let max_retries = args
-        .max_retries
-        .or(config.as_ref().and_then(|c| c.max_retries))
-        .unwrap_or(3);
 
     // validar todos los valores efectivos (CLI > TOML > defaults) antes
     // de crear directorios o procesar archivos. Un valor inválido termina con
     // código de salida no cero y un mensaje claro.
     if let Err(e) = validate_settings(
-        dpi,
-        quality,
-        workers,
-        brightness,
-        contrast,
-        gamma,
-        invert_threshold,
-        &invert_pages,
+        settings.dpi,
+        settings.quality,
+        settings.workers,
+        settings.brightness,
+        settings.contrast,
+        settings.gamma,
+        settings.invert_threshold,
+        &settings.invert_pages,
     ) {
         eprintln!("❌ Configuración inválida: {e}");
         std::process::exit(1);
@@ -985,7 +1074,7 @@ fn main() {
 
     println!(
         "Procesando {} PDFs (dpi={}, quality={}, workers={})",
-        total, dpi, quality, workers
+        total, settings.dpi, settings.quality, settings.workers
     );
 
     // barra de progreso global (PDFs completados).
@@ -998,7 +1087,7 @@ fn main() {
             .progress_chars("#>-"),
     );
 
-    let invert_pages_set: HashSet<usize> = invert_pages.iter().copied().collect();
+    let invert_pages_set: HashSet<usize> = settings.invert_pages.iter().copied().collect();
 
     // Leer configuración de DPI por archivo si se proporciona.
     let dpi_config = args
@@ -1014,8 +1103,10 @@ fn main() {
     // Conservar las rutas para el procesamiento secuencial de resultados.
     let pdf_paths: Vec<PathBuf> = pdfs.clone();
 
-    let success = rayon::ThreadPoolBuilder::new()
-        .num_threads(workers)
+    // `had_errors` es verdadero si al menos una conversión falló o hubo
+    // errores de recorrido; en ese caso el proceso termina con código no cero.
+    let had_errors = rayon::ThreadPoolBuilder::new()
+        .num_threads(settings.workers)
         .build()
         .unwrap()
         .install(|| {
@@ -1037,21 +1128,21 @@ fn main() {
                     match pdf_to_cbz(
                         &pdf,
                         &output_dir,
-                        dpi,
-                        quality,
+                        settings.dpi,
+                        settings.quality,
                         args.force,
-                        delete_pdf,
-                        invert,
+                        settings.delete_pdf,
+                        settings.invert,
                         &invert_pages_set,
-                        invert_threshold,
-                        grayscale,
-                        threshold,
-                        brightness,
-                        contrast,
-                        gamma,
+                        settings.invert_threshold,
+                        settings.grayscale,
+                        settings.threshold,
+                        settings.brightness,
+                        settings.contrast,
+                        settings.gamma,
                         dpi_override,
-                        workers,
-                        max_retries,
+                        settings.workers,
+                        settings.max_retries,
                         &progress,
                     ) {
                         Ok(success) => Ok(success),
@@ -1113,7 +1204,7 @@ fn main() {
             !errors.is_empty() || !walk_errors.is_empty()
         });
 
-    if !success {
+    if had_errors {
         std::process::exit(1);
     }
 }
@@ -1160,9 +1251,8 @@ mod tests {
 
     #[test]
     fn zero_dpi_rejected() {
-        let (mut dpi, q, w, b, c, g, t, p) = valid_settings();
-        dpi = 0;
-        assert!(validate_settings(dpi, q, w, b, c, g, t, &p).is_err());
+        let (_dpi, q, w, b, c, g, t, p) = valid_settings();
+        assert!(validate_settings(0, q, w, b, c, g, t, &p).is_err());
     }
 
     #[test]
@@ -1218,5 +1308,388 @@ mod tests {
         let (dpi, q, w, b, c, g, t, _) = valid_settings();
         assert!(validate_settings(dpi, q, w, b, c, g, t, &[1, 3, 5]).is_ok());
         assert!(validate_settings(dpi, q, w, b, c, g, t, &[0]).is_err());
+    }
+
+    // ------------------------------------------------------------------
+    // Tests de las funciones puras de imagen
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn grayscale_maps_channels_to_weighted_luminance() {
+        // 0.299*100 + 0.587*150 + 0.114*200 = 140.75 -> trunca a 140
+        let mut rgb = vec![100, 150, 200];
+        to_grayscale(&mut rgb);
+        assert_eq!(rgb, vec![140, 140, 140]);
+    }
+
+    #[test]
+    fn grayscale_preserves_extremes_and_stays_in_channel_range() {
+        let mut white = vec![255, 255, 255];
+        to_grayscale(&mut white);
+        assert_eq!(white, vec![255, 255, 255]);
+
+        let mut black = vec![0, 0, 0];
+        to_grayscale(&mut black);
+        assert_eq!(black, vec![0, 0, 0]);
+
+        // El gris resultante queda entre el canal mínimo y máximo, y los
+        // tres canales quedan iguales.
+        let mut rgb = vec![10, 200, 50];
+        to_grayscale(&mut rgb);
+        assert_eq!(rgb[0], rgb[1]);
+        assert_eq!(rgb[1], rgb[2]);
+        assert!((10..=200).contains(&(rgb[0] as i32)));
+    }
+
+    #[test]
+    fn adjust_identity_for_neutral_values() {
+        // brillo 0, contraste 1 y gamma 1 no deben alterar ningún valor.
+        // La función cortocircuita en este caso para que el contrato sea
+        // exacto en todas las plataformas (sin deriva de redondeo f32).
+        let mut rgb: Vec<u8> = (0..=255u8).flat_map(|v| [v, v, v]).collect();
+        let original = rgb.clone();
+        adjust_brightness_contrast_gamma(&mut rgb, 0.0, 1.0, 1.0);
+        assert_eq!(rgb, original);
+    }
+
+    #[test]
+    fn adjust_brightness_saturates_at_extremes() {
+        let mut up = vec![10, 128, 250];
+        adjust_brightness_contrast_gamma(&mut up, 100.0, 1.0, 1.0);
+        assert_eq!(up, vec![255, 255, 255]);
+
+        let mut down = vec![10, 128, 250];
+        adjust_brightness_contrast_gamma(&mut down, -100.0, 1.0, 1.0);
+        assert_eq!(down, vec![0, 0, 0]);
+    }
+
+    #[test]
+    fn adjust_contrast_zero_flattens_to_midpoint() {
+        // contraste 0 colapsa toda la imagen al punto medio (0.5 * 255 = 127).
+        let mut rgb = vec![0, 128, 255];
+        adjust_brightness_contrast_gamma(&mut rgb, 0.0, 0.0, 1.0);
+        assert_eq!(rgb, vec![127, 127, 127]);
+    }
+
+    #[test]
+    fn adjust_gamma_direction_on_midtones() {
+        // gamma > 1 aclara medios tonos; gamma < 1 los oscurece.
+        let mut lighter = vec![128, 128, 128];
+        adjust_brightness_contrast_gamma(&mut lighter, 0.0, 1.0, 2.0);
+        assert_eq!(lighter[0], 180);
+
+        let mut darker = vec![128, 128, 128];
+        adjust_brightness_contrast_gamma(&mut darker, 0.0, 1.0, 0.5);
+        assert_eq!(darker[0], 64);
+    }
+
+    #[test]
+    fn binarize_threshold_edges() {
+        // Luminancia justo debajo, igual y encima del umbral (128).
+        let mut below = vec![127, 127, 127];
+        binarize(&mut below, 128);
+        assert_eq!(below, vec![0, 0, 0]);
+
+        let mut equal = vec![128, 128, 128];
+        binarize(&mut equal, 128);
+        assert_eq!(equal, vec![255, 255, 255]); // >= umbral => blanco
+
+        let mut above = vec![129, 129, 129];
+        binarize(&mut above, 128);
+        assert_eq!(above, vec![255, 255, 255]);
+    }
+
+    #[test]
+    fn binarize_extreme_thresholds() {
+        let mut px = vec![0, 0, 0];
+        binarize(&mut px, 0);
+        assert_eq!(px, vec![255, 255, 255]); // umbral 0 => todo blanco
+
+        px = vec![254, 254, 254];
+        binarize(&mut px, 255);
+        assert_eq!(px, vec![0, 0, 0]);
+
+        px = vec![255, 255, 255];
+        binarize(&mut px, 255);
+        assert_eq!(px, vec![255, 255, 255]);
+    }
+
+    #[test]
+    fn average_luminance_endpoints_and_empty() {
+        let white = vec![255, 255, 255];
+        assert!((average_luminance(&white) - 1.0).abs() < 1e-6);
+
+        let black = vec![0, 0, 0];
+        assert_eq!(average_luminance(&black), 0.0);
+
+        // Contrato con buffer vacío: 0.0 (no hay píxeles que promediar).
+        assert_eq!(average_luminance(&[]), 0.0);
+    }
+
+    #[test]
+    fn average_luminance_mid_gray() {
+        let mid = vec![128, 128, 128];
+        assert!((average_luminance(&mid) - 128.0 / 255.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn meets_threshold_zero_always_true() {
+        assert!(meets_threshold(&[0, 0, 0], 0.0));
+        assert!(meets_threshold(&[255, 255, 255], 0.0));
+        assert!(meets_threshold(&[], 0.0));
+    }
+
+    #[test]
+    fn meets_threshold_compares_strictly() {
+        let dark = vec![50, 50, 50];
+        let bright = vec![200, 200, 200];
+        assert!(!meets_threshold(&dark, 0.5));
+        assert!(meets_threshold(&bright, 0.5));
+
+        // La comparación es estricta (>): luminancia exactamente igual al
+        // umbral no cumple (una imagen blanca pura tiene luminancia 1.0).
+        let white = vec![255, 255, 255];
+        assert!(!meets_threshold(&white, 1.0));
+    }
+
+    #[test]
+    fn invert_two_tone_channel_preserves_range() {
+        // Canal R con dos tonos (0 y 255) se invierte manteniendo el rango;
+        // G y B uniformes no cambian.
+        let rgb = vec![0, 100, 100, 255, 100, 100];
+        let out = invert_colors_preserving_range(&rgb, 2, 1);
+        assert_eq!(out, vec![255, 100, 100, 0, 100, 100]);
+    }
+
+    #[test]
+    fn invert_preserves_channel_min_max_range() {
+        // R con rango 10..200: los extremos se intercambian y el rango se
+        // conserva; G y B uniformes en 0 quedan sin cambios.
+        let rgb = vec![10, 0, 0, 200, 0, 0];
+        let out = invert_colors_preserving_range(&rgb, 2, 1);
+        assert_eq!(out[0], 200);
+        assert_eq!(out[3], 10);
+        assert_eq!(out[1], 0);
+        assert_eq!(out[4], 0);
+    }
+
+    #[test]
+    fn invert_uniform_image_is_unchanged() {
+        // Canales sin contraste (uniformes) se dejan intactos.
+        let rgb = vec![42, 99, 200, 42, 99, 200];
+        let out = invert_colors_preserving_range(&rgb, 2, 1);
+        assert_eq!(out, rgb);
+    }
+
+    #[test]
+    fn invert_empty_buffer_returns_empty() {
+        // Contrato: buffer vacío con dimensiones 0x0 produce salida vacía.
+        let out = invert_colors_preserving_range(&[], 0, 0);
+        assert!(out.is_empty());
+    }
+
+    // ------------------------------------------------------------------
+    // Tests de configuración y precedencia
+    // ------------------------------------------------------------------
+
+    static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    /// Crea un directorio temporal único por test y lo limpia al final.
+    fn test_dir(tag: &str) -> PathBuf {
+        let seq = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cbzforge-unit-{}-{}-{}",
+            tag,
+            std::process::id(),
+            seq
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn load_config_missing_file_is_not_error() {
+        // Un archivo de configuración por defecto ausente NO es un error:
+        // se devuelve None y se usan los defaults.
+        let dir = test_dir("cfg-missing");
+        let missing = dir.join("no-existe.toml");
+        assert!(load_config(&missing).unwrap().is_none());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn load_config_empty_file_has_all_none() {
+        let dir = test_dir("cfg-empty");
+        let path = dir.join("cbzforge.toml");
+        fs::write(&path, "").unwrap();
+        let cfg = load_config(&path).unwrap().unwrap();
+        assert_eq!(cfg, Config::default());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn load_config_parses_values_and_aliases() {
+        let dir = test_dir("cfg-valid");
+        let path = dir.join("cbzforge.toml");
+        fs::write(
+            &path,
+            "dpi = 300\nquality = 80\nkeep-pdf = true\ndelete_pdf = false\ninvert-pages = [1, 3]\ninvert-threshold = 0.4\nmax_retries = 5\n",
+        )
+        .unwrap();
+        let cfg = load_config(&path).unwrap().unwrap();
+        assert_eq!(cfg.dpi, Some(300));
+        assert_eq!(cfg.quality, Some(80));
+        assert_eq!(cfg.keep_pdf, Some(true)); // alias con guion "keep-pdf"
+        assert_eq!(cfg.delete_pdf, Some(false)); // alias "delete-pdf" / clave con underscore
+        assert_eq!(cfg.invert_pages, Some(vec![1, 3]));
+        assert_eq!(cfg.invert_threshold, Some(0.4));
+        assert_eq!(cfg.max_retries, Some(5));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn load_config_invalid_toml_is_error() {
+        let dir = test_dir("cfg-invalid");
+        let path = dir.join("cbzforge.toml");
+        // Valor con tipo equivocado.
+        fs::write(&path, "dpi = \"no-es-un-numero\"\n").unwrap();
+        assert!(load_config(&path).is_err());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn load_config_ignores_unknown_keys() {
+        // Comportamiento actual: serde ignora claves no declaradas (no hay
+        // deny_unknown_fields). Un typo en el TOML pasa desapercibido; si se
+        // quiere endurecer.
+        let dir = test_dir("cfg-unknown");
+        let path = dir.join("cbzforge.toml");
+        fs::write(&path, "clave-desconocida = 1\ndpi = 300\n").unwrap();
+        let cfg = load_config(&path).unwrap().unwrap();
+        assert_eq!(cfg.dpi, Some(300));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn dpi_config_missing_file_is_empty() {
+        let dir = test_dir("dpi-missing");
+        let map = parse_dpi_config(&dir.join("no-existe.txt")).unwrap();
+        assert!(map.is_empty());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn dpi_config_parses_comments_and_entries() {
+        let dir = test_dir("dpi-valid");
+        let path = dir.join("dpi.txt");
+        fs::write(&path, "# comentario\n\nlibro.pdf=300\n  otro.pdf = 150  \nsin-igual\n").unwrap();
+        let map = parse_dpi_config(&path).unwrap();
+        assert_eq!(map.get("libro.pdf"), Some(&300));
+        assert_eq!(map.get("otro.pdf"), Some(&150));
+        assert_eq!(map.len(), 2); // líneas sin '=' se ignoran
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn dpi_config_rejects_invalid_values() {
+        let dir = test_dir("dpi-invalid");
+        let path = dir.join("dpi.txt");
+        fs::write(&path, "libro.pdf=0\n").unwrap();
+        assert!(parse_dpi_config(&path).is_err()); // DPI 0 es inválido
+        fs::write(&path, "libro.pdf=abc\n").unwrap();
+        assert!(parse_dpi_config(&path).is_err()); // DPI no numérico
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn resolve_uses_defaults_when_nothing_else() {
+        let s = resolve_settings(&Args::default(), None);
+        assert_eq!(s.dpi, 200);
+        assert_eq!(s.quality, 90);
+        assert_eq!(s.workers, 4);
+        assert_eq!(s.invert_threshold, 0.0);
+        assert_eq!(s.brightness, 0.0);
+        assert_eq!(s.contrast, 1.0);
+        assert_eq!(s.gamma, 1.0);
+        assert_eq!(s.max_retries, 3);
+        assert!(!s.keep_pdf && !s.delete_pdf && !s.invert && !s.grayscale);
+        assert!(s.threshold.is_none());
+        assert!(s.invert_pages.is_empty());
+    }
+
+    #[test]
+    fn resolve_toml_overrides_defaults() {
+        let cfg = Config {
+            dpi: Some(300),
+            quality: Some(50),
+            workers: Some(2),
+            invert: Some(true),
+            grayscale: Some(true),
+            threshold: Some(200),
+            ..Default::default()
+        };
+        let s = resolve_settings(&Args::default(), Some(&cfg));
+        assert_eq!(s.dpi, 300);
+        assert_eq!(s.quality, 50);
+        assert_eq!(s.workers, 2);
+        assert!(s.invert);
+        assert!(s.grayscale);
+        assert_eq!(s.threshold, Some(200));
+    }
+
+    #[test]
+    fn resolve_cli_overrides_toml() {
+        let cfg = Config {
+            dpi: Some(300),
+            invert_pages: Some(vec![1, 2]),
+            ..Default::default()
+        };
+
+        // CLI gana sobre TOML.
+        let args = Args {
+            dpi: Some(600),
+            invert_pages: vec![7],
+            ..Args::default()
+        };
+        let s = resolve_settings(&args, Some(&cfg));
+        assert_eq!(s.dpi, 600);
+        assert_eq!(s.invert_pages, vec![7]); // lista CLI no vacía gana
+
+        // Lista CLI vacía (omitida) -> conserva el valor TOML.
+        let args = Args {
+            dpi: Some(600),
+            ..Args::default()
+        };
+        let s = resolve_settings(&args, Some(&cfg));
+        assert_eq!(s.invert_pages, vec![1, 2]);
+    }
+
+    #[test]
+    fn resolve_boolean_flags_from_toml_and_cli() {
+        // TOML puede activar los booleanos.
+        let cfg = Config {
+            keep_pdf: Some(true),
+            delete_pdf: Some(true),
+            invert: Some(true),
+            ..Default::default()
+        };
+        let s = resolve_settings(&Args::default(), Some(&cfg));
+        assert!(s.keep_pdf && s.delete_pdf && s.invert);
+
+        // CLI también puede activarlos (sin TOML).
+        let args = Args {
+            delete_pdf: true,
+            ..Args::default()
+        };
+        let s = resolve_settings(&args, None);
+        assert!(s.delete_pdf && !s.keep_pdf);
+
+        // Limitación conocida: un flag de CLI en falso no puede desactivar un
+        // valor verdadero del TOML, porque el bool de Clap con default false
+        // no distingue "omitido" de "explícito en falso".
+        let args = Args::default();
+        let s = resolve_settings(&args, Some(&cfg));
+        assert!(s.keep_pdf);
     }
 }

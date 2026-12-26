@@ -169,68 +169,148 @@ errores de conversión o de recorrido (antes devolvía éxito siempre).
 
 ## Fase 2: establecer tests y contratos observables
 
-### 2.1 Crear una base de tests unitarios
+> **Estado: IMPLEMENTADA.** Los cuatro puntos se cubren con tests unitarios en
+> `src/main.rs` (Fase 2.1 y 2.2) y tests de proceso en `tests/` (Fase 2.3 y
+> 2.4): `tests/common/mod.rs` (utilidades y generador de fixtures),
+> `tests/conversion.rs` y `tests/cli.rs`. Para que la precedencia fuera
+> testeable sin ejecutar el binario, la resolución de valores se extrajo de
+> `main` a una función pura `resolve_settings(&Args, Option<&Config>) ->
+> EffectiveSettings` (mismo comportamiento que antes; la separación en
+> módulos completos sigue siendo la Fase 3). Los fixtures PDF se generan en
+> tiempo de ejecución: son pequeños, deterministas y redistribuibles.
 
-Extraer o probar las funciones puras de imagen con muestras pequeñas y
-deterministas:
+### 2.1 Crear una base de tests unitarios — HECHO
 
-- conversión a escala de grises;
-- ajuste brillo/contraste/gamma;
-- binarización en valores justo debajo, iguales y encima del umbral;
-- luminancia media y decisión del umbral de inversión;
-- inversión por canal, incluyendo canales uniformes;
-- comportamiento con buffer vacío o dimensiones inválidas, según el contrato.
+Tests en el módulo `tests` de `src/main.rs` sobre las funciones puras de
+imagen, comprobando resultados y bordes (no solo constantes):
 
-Los tests deben comprobar resultados y bordes, no solo repetir constantes de
-implementación.
+- `to_grayscale`: valor ponderado conocido (100,150,200 → 140), conservación
+  del negro/blanco puro y el invariante “el gris queda entre el canal mínimo
+  y máximo y los canales quedan iguales”.
+- `adjust_brightness_contrast_gamma`: identidad con valores neutros sobre los
+  256 niveles; saturación a 0/255 con brillo ±100; contraste 0 colapsa al
+  punto medio (127); dirección del gamma en medios tonos (gamma 2 aclara 128
+  → 180, gamma 0.5 oscurece → 64).
 
-### 2.2 Probar configuración y precedencia
+  El test de identidad destapó un problema real: la aritmética f32 de la LUT
+  (`(v - 0.5) * contraste + 0.5`) no recupera `v` exactamente para todos los
+  niveles con parámetros neutros (en Linux, `lut[i] = i-1` para i en 1..63;
+  en Windows el redondeo difiere). Se endureció la función con un
+  cortocircuito: si brillo == 0, contraste == 1 y gamma == 1 se devuelve la
+  imagen sin cambios, haciendo el contrato exacto en todas las plataformas.
+  En producción el cambio es neutro: `render_page` ya omitía la llamada con
+  parámetros neutros.
+- `binarize`: valores justo debajo (127), iguales (128) y encima (129) del
+  umbral 128, incluyendo la frontera `>=` (igual al umbral → blanco); umbrales
+  extremos 0 y 255.
+- `average_luminance` / `meets_threshold`: extremos 0.0 y 1.0, gris medio,
+  buffer vacío (contrato: 0.0), umbral 0 siempre verdadero y comparación
+  estricta (luminancia exactamente igual al umbral no cumple).
+- `invert_colors_preserving_range`: canal de dos tonos invierte conservando
+  el rango (0↔255, 10↔200), canales uniformes intactos, imagen uniforme sin
+  cambios y buffer vacío → salida vacía (contrato con dimensiones 0x0).
 
-Cubrir:
+Además se corrigió la documentación de `--gamma` (el código aplica
+`v^(1/gamma)`: gamma > 1 aclara medios tonos, < 1 los oscurece); el texto de
+la ayuda y el docstring decían lo contrario que el comportamiento real.
 
-- TOML válido, vacío e inválido;
-- valores por defecto;
-- precedencia CLI sobre TOML y TOML sobre defaults;
-- booleanos que puedan sobrescribirse explícitamente en ambas direcciones;
-- configuración DPI por archivo, líneas comentadas y entradas inválidas;
-- política para un archivo de configuración por defecto ausente frente a uno
-  explícitamente solicitado que no existe.
+### 2.2 Probar configuración y precedencia — HECHO
 
-### 2.3 Crear tests de integración
+Nueva función pura `resolve_settings` + `EffectiveSettings` (estructura con
+los valores ya resueltos) y `impl Default for Args` para construir argumentos
+en tests. Cobertura:
 
-Incluir fixtures PDF pequeños y con licencia compatible, o generarlos durante
-los tests si es fiable. Validar:
+- `load_config`: archivo ausente → `Ok(None)` (no es error); TOML vacío →
+  todos los campos `None`; TOML válido con alias (`keep-pdf`, `delete-pdf`,
+  `invert-pages`, `invert-threshold`); TOML inválido (tipo equivocado) →
+  error. Hallazgo: serde **ignora** las claves desconocidas (no hay
+  `deny_unknown_fields`), así que un typo en el TOML pasa desapercibido; el
+  test documenta el comportamiento actual y el endurecimiento queda como
+  candidata para la Fase 4 (config tipada).
+- `parse_dpi_config`: archivo ausente → mapa vacío; entradas válidas con
+  comentarios, líneas en blanco y líneas sin `=` ignoradas; DPI 0 y DPI no
+  numérico → error.
+- Precedencia: defaults (200/90/4/3, umbrales neutros) sin CLI ni TOML;
+  TOML sobrescribe defaults; CLI sobrescribe TOML; lista `invert-pages` de CLI
+  vacía (omitida) conserva el valor TOML.
+- Booleanos: TOML y CLI pueden activarlos. **Limitación documentada**: un
+  flag de CLI en falso no puede desactivar un valor verdadero del TOML, porque
+  el `bool` de Clap con default `false` no distingue “omitido” de “explícito
+  en falso”. La corrección completa (presencia explícita en ambas direcciones)
+  es la Fase 4.3; los tests fijan la semántica actual y la limitación queda
+  anotada en el código.
 
-- conversión de un PDF de una y varias páginas;
-- nombres y orden de páginas dentro del CBZ;
-- que el ZIP se pueda abrir y contenga imágenes válidas;
-- `--force` y destino ya existente;
-- archivo PDF vacío, inválido y protegido, si el fixture es reproducible;
-- fallo parcial y preservación del original;
-- `--keep-pdf` o la nueva política equivalente;
-- colisiones de nombres;
-- reporte de errores.
+### 2.3 Crear tests de integración — HECHO
 
-Evitar fixtures grandes o documentos con derechos de autor no autorizados.
+`tests/conversion.rs` ejecuta el binario real sobre directorios temporales
+únicos. Los fixtures NO se distribuyen: `tests/common/mod.rs::build_pdf`
+genera PDFs mínimos válidos (estructura PDF 1.4 con xref y offsets correctos,
+1-N páginas de 200x200 pt con un rectángulo) en tiempo de ejecución:
+pequeños, reproducibles y redistribuibles.
 
-### 2.4 Probar la interfaz CLI
+Validado:
 
-Usar tests de proceso para verificar:
+- conversión de un PDF de una página y de varias;
+- nombres y orden de páginas (`page-001.jpg`… en orden) dentro del CBZ;
+- el ZIP se abre (`zip::ZipArchive`) y cada entrada es un JPEG decodificable
+  (`image::load_from_memory`);
+- `--force` y destino ya existente (sin `--force` se omite con aviso y el CBZ
+  no se toca; con `--force` se sobrescribe y vuelve a ser ZIP válido);
+- PDF inválido (sin magic bytes) y PDF truncado (pasa magic bytes pero no
+  parsea): exit 1, sin CBZ publicado, original preservado y errores.log;
+  los reintentos se informan y `--max-retries 0` los desactiva;
+- fallo parcial: el bueno se convierte íntegro, el malo aparece solo en
+  errores.log, exit 1;
+- política de datos: conservación por defecto, `--delete-pdf` elimina el
+  original tras el éxito y `--keep-pdf` (obsoleto) es un no-op;
+- colisiones de nombres (incluida colisión por mayúsculas/minúsculas) abortan
+  el lote sin escribir nada;
+- ausencia de PDFs: exit 0 con mensaje claro;
+- DPI por archivo: `--dpi-config` cambia el tamaño de render real (~200 px a
+  72 dpi frente a ~556 px por defecto); una entrada inválida se informa por
+  stderr y la conversión continúa con el DPI por defecto.
 
-- `--help` y `--version`;
-- códigos de salida;
-- argumentos inválidos;
-- salida de resumen;
-- fallo parcial del lote;
-- ausencia de PDFs;
-- opciones de configuración.
+Pendiente reconocido: un fixture de PDF protegido/cifrado no es reproducible
+sin un generador de cifrado, así que la ruta “PDF protegido” no se prueba en
+integración (la lógica de `DecryptionError` queda cubierta por revisión de
+código, no por test).
+
+### 2.4 Probar la interfaz CLI — HECHO
+
+`tests/cli.rs` verifica el contrato del proceso:
+
+- `--help` (exit 0, menciona las opciones principales y marca `--keep-pdf`
+  como obsoleto) y `--version` (exit 0, coincide con `CARGO_PKG_VERSION`);
+- códigos de salida: 0 en éxito, 1 en configuración inválida/contradictoria,
+  fallo parcial o colisión, y no-cero en errores de parseo de Clap;
+- argumentos inválidos (`--dpi no-es-numero`, flag inexistente) y valores
+  efectivos fuera de rango (`--quality 0`, `--workers 0`,
+  `--brightness=-200`, `--contrast=-1`, `--invert-threshold=1.5`);
+- `--keep-pdf` + `--delete-pdf` → exit 1 con mensaje de configuración
+  contradictoria;
+- salida de resumen (`✅ N convertidos de M`, `Comprimido:`) y reporte
+  `errores.log` en fallo parcial;
+- opciones de configuración: TOML por defecto ausente tolerado, TOML inválido
+  informado por stderr con continuación en defaults, y `--config` explícito
+  aplicado (verificado vía DPI efectivo en el tamaño de imagen).
+
+Estos tests de proceso destaparon un **bug real preexistente** (de la Fase 1):
+el código de salida estaba **invertido**. El closure devolvía
+`!errors.is_empty() || !walk_errors.is_empty()` (verdadero = *hubo problemas*)
+en una variable llamada `success`, y el programa hacía `if !success { exit(1) }`;
+el resultado era `exit(1)` en un lote limpio y `exit(0)` en un lote con
+errores — lo contrario del contrato documentado en la propia Fase 1. Corregido
+renombrando la variable a `had_errors` y usando `if had_errors { exit(1) }`.
+Esto deja el contrato correcto (0 en éxito, no-cero ante errores de conversión
+o de recorrido) que la Fase 6.1 formalizará aún más. Es exactamente el valor
+de la Fase 2: un contrato verificable que catchesea regresiones.
 
 ### Criterios de aceptación
 
-- Las funciones críticas de imagen y configuración tienen tests.
-- Existe al menos un test de integración que abre el CBZ generado.
-- Los errores y códigos de salida tienen contrato verificable.
-- Los fixtures son pequeños, reproducibles y redistribuibles.
+- [x] Las funciones críticas de imagen y configuración tienen tests.
+- [x] Existe al menos un test de integración que abre el CBZ generado.
+- [x] Los errores y códigos de salida tienen contrato verificable.
+- [x] Los fixtures son pequeños, reproducibles y redistribuibles.
 
 ---
 
@@ -780,9 +860,10 @@ clara que un script multiplataforma complejo.
 - [x] No se publican archivos CBZ parciales. (Fase 1)
 - [x] Colisiones y errores de filesystem son explícitos. (Fase 1)
 - [x] La configuración efectiva se valida antes de procesar. (Fase 1)
-- [ ] La precedencia CLI/TOML/default está probada.
-- [ ] Los filtros principales tienen tests de casos límite.
-- [ ] La integración verifica el contenido de un CBZ real.
+- [x] La precedencia CLI/TOML/default está probada. (Fase 2.2; la
+      sobrescritura bidireccional de booleanos queda para la Fase 4.3)
+- [x] Los filtros principales tienen tests de casos límite. (Fase 2.1)
+- [x] La integración verifica el contenido de un CBZ real. (Fase 2.3)
 - [ ] La CLI comunica estados y errores mediante exit codes.
 - [ ] La memoria y el paralelismo se han medido antes de optimizar.
 - [ ] README, ayuda y configuración describen el mismo comportamiento.
