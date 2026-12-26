@@ -328,6 +328,11 @@ main -> parsear argumentos -> ejecutar aplicación -> mapear resultado a exit co
 La biblioteca permitirá probar configuración, filtros y conversión sin
 depender de la ejecución del binario.
 
+**Estado: implementado.** Se creó `src/lib.rs` como raíz de la biblioteca
+pública y `src/main.rs` quedó como adaptador fino de CLI que solo parsea
+argumentos con Clap, llama a `cbzforge::run()` y mapea el resultado a un
+código de salida mediante `cbzforge::exit_code()`.
+
 ### 3.2 Estructura inicial recomendada
 
 Empezar con módulos de responsabilidades claras:
@@ -355,17 +360,41 @@ No es obligatorio crear un módulo por función. Agrupar por capacidades y
 mantener los módulos privados mientras no exista una API pública que
 justifique exportarlos.
 
+**Estado: implementado.** Se creó exactamente la estructura recomendada:
+`src/lib.rs`, `src/cli.rs`, `src/config.rs`, `src/discovery.rs`,
+`src/image/mod.rs` + `src/image/filters.rs`, `src/conversion/mod.rs` +
+`src/conversion/pdf.rs` + `src/conversion/archive.rs` +
+`src/conversion/pipeline.rs`, `src/reporting.rs` y `src/error.rs`.
+
 ### 3.3 Separar responsabilidades concretas
 
 - `cli.rs`: definición de Clap y conversión de argumentos a configuración.
+  **Estado: implementado.** `Args` con clap::derive, `Default` para tests.
 - `config.rs`: carga, fusión y validación de TOML y DPI por archivo.
+  **Estado: implementado.** `Config`, `EffectiveSettings`, `load_config`,
+  `parse_dpi_config`, `resolve_settings` (CLI > TOML > defaults),
+  `validate_settings`.
 - `discovery.rs`: validación de entrada y enumeración determinista de PDFs.
+  **Estado: implementado.** `find_pdfs`, `validate_pdf_magic`,
+  `detect_output_collisions`.
 - `image/filters.rs`: filtros puros de RGB.
+  **Estado: implementado.** `to_grayscale`, `adjust_brightness_contrast_gamma`,
+  `binarize`, `average_luminance`, `meets_threshold`,
+  `invert_colors_preserving_range`.
 - `conversion/pdf.rs`: apertura e interpretación/renderizado Hayro.
+  **Estado: implementado.** `render_pdf_to_images` (renderizado de páginas
+  a JPEG en memoria, paralelo o secuencial).
 - `conversion/archive.rs`: codificación y escritura CBZ.
+  **Estado: implementado.** `write_cbz_atomic` (escritura atómica con
+  temporal + rename), `temp_cbz_path`.
 - `conversion/pipeline.rs`: coordinación por PDF, workers y reintentos.
+  **Estado: implementado.** `pdf_to_cbz` con reintentos y borrado opcional
+  del original tras éxito.
 - `reporting.rs`: progreso, resumen y reporte de fallos.
+  **Estado: implementado.** barras de progreso con indicatif, resumen por
+  pantalla, reporte `errores.log`.
 - `error.rs`: errores de dominio cuando ayuden a decidir recuperación o salida.
+  **Estado: implementado.** `ErrorKind`, `AppError`, `Result<T>` tipado.
 
 ### 3.4 Evitar abstracciones prematuras
 
@@ -373,12 +402,29 @@ No añadir traits para cada servicio ni capas de inyección genéricas sin un ca
 de prueba o segundo backend que lo requiera. Mantener el diseño simple y usar
 interfaces solo para puntos donde faciliten pruebas o extensibilidad real.
 
+**Estado: implementado.** No se añadieron traits ni capas de inyección
+genéricas. Los módulos son privados dentro del crate y solo se expone lo
+necesario mediante re-exports en `lib.rs`.
+
 ### Criterios de aceptación
 
 - `main.rs` deja de contener lógica de filtros, ZIP y procesamiento por lotes.
+  **Estado: cumplido.** `src/main.rs` solo tiene `Args::parse()`,
+  `cbzforge::run()` y `cbzforge::exit_code()`.
 - Los módulos se pueden probar individualmente.
+  **Estado: cumplido.** 39 tests unitarios en `src/lib.rs` cubren
+  configuración, filtros de imagen, colisiones y precedencia CLI/TOML.
 - El comportamiento existente queda protegido por la suite de tests.
+  **Estado: cumplido.** 22 tests de integración (10 en `tests/cli.rs`,
+  12 en `tests/conversion.rs`) que ejecutan el binario real y verifican
+  el comportamiento completo: ayuda, versión, argumentos inválidos,
+  conversión single/multi-página, --force, PDFs inválidos, reintentos,
+  --delete-pdf, --keep-pdf, colisiones, directorio vacío, DPI por archivo,
+  configuración TOML inválida.
 - No se introduce una API pública accidental.
+  **Estado: cumplido.** Solo se re-exportan los elementos necesarios desde
+  `lib.rs` (`Args`, `Config`, `EffectiveSettings`, funciones de
+  descubrimiento, conversión, reporte y filtros).
 
 ---
 

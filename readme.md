@@ -34,6 +34,27 @@ cargo build --release
 
 El binario quedará en `target/release/cbzforge`.
 
+## Arquitectura interna
+
+Desde la versión 0.2, el código se separó en una **biblioteca interna** (`src/lib.rs`)
+y un **adaptador de CLI** (`src/main.rs`). Esto permite probar configuración,
+filtros y conversión sin depender de la ejecución del binario:
+
+- **`src/lib.rs`** — punto de entrada de la aplicación (`run()`, `exit_code()`) y
+  re-exports de todos los módulos.
+- **`src/cli.rs`** — definición de argumentos con Clap (`Args`).
+- **`src/config.rs`** — carga, fusión y validación de TOML y DPI por archivo.
+- **`src/discovery.rs`** — validación de entrada y enumeración determinista de PDFs.
+- **`src/image/filters.rs`** — filtros puros de RGB.
+- **`src/conversion/pdf.rs`** — renderizado Hayro de PDFs a imágenes.
+- **`src/conversion/archive.rs`** — escritura atómica de CBZ.
+- **`src/conversion/pipeline.rs`** — coordinación por PDF, workers y reintentos.
+- **`src/reporting.rs`** — progreso, resumen y reporte de fallos.
+- **`src/error.rs`** — tipos de error de dominio.
+
+El binario (`src/main.rs`) solo se encarga de parsear argumentos, ejecutar la
+biblioteca y mapear el resultado a un código de salida del proceso.
+
 ## Uso
 
 ```bash
@@ -49,11 +70,25 @@ cbzforge/
 ├── Cargo.toml
 ├── Cargo.lock
 ├── src/
-│   └── main.rs         # Programa principal (Rust)
+│   ├── main.rs            # Adaptador CLI (solo parsea argumentos y llama a la lib)
+│   ├── lib.rs             # Biblioteca interna con toda la lógica de negocio
+│   ├── cli.rs             # Definición de argumentos Clap (Args)
+│   ├── config.rs          # Carga/fusión/validación de TOML y DPI por archivo
+│   ├── discovery.rs       # Validación de entrada y enumeración de PDFs
+│   ├── image/
+│   │   ├── mod.rs
+│   │   └── filters.rs     # Filtros puros de RGB
+│   ├── conversion/
+│   │   ├── mod.rs
+│   │   ├── pdf.rs         # Renderizado Hayro de PDFs a JPEG
+│   │   ├── archive.rs     # Escritura atómica de CBZ (ZIP)
+│   │   └── pipeline.rs    # Coordinación por PDF, workers y reintentos
+│   ├── reporting.rs       # Progreso, resumen y reporte de fallos
+│   └── error.rs           # Tipos de error de dominio
 ├── color/
-│   └── main.py         # Prueba original de inversión de color (Python)
-├── target/             # Compilado generado por Cargo
-└── readme.md           # Este archivo
+│   └── main.py            # Prueba original de inversión de color (Python)
+├── target/                # Compilado generado por Cargo
+└── readme.md              # Este archivo
 ```
 
 ### Ejemplos
