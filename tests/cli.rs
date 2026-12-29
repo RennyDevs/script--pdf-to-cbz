@@ -126,6 +126,45 @@ fn success_summary_and_exit_zero() {
 }
 
 #[test]
+fn glob_input_converts_only_matching_pdfs() {
+    let dir = temp_dir("cli-glob");
+    fs::write(dir.join("cap1.pdf"), build_pdf(1, None)).unwrap();
+    fs::write(dir.join("cap2.pdf"), build_pdf(1, None)).unwrap();
+    fs::write(dir.join("otra.pdf"), build_pdf(1, None)).unwrap();
+
+    let out = dir.join("salida");
+    // El patrón se pasa literal (no hay shell intermedio): solo se
+    // convierten los PDFs que lo cumplen.
+    let res = run(&dir, &["cap*.pdf", out.to_str().unwrap()]);
+    assert_eq!(res.code, Some(0), "stderr: {}", res.stderr);
+    assert!(res.stdout.contains("2 convertidos de 2"), "stdout: {}", res.stdout);
+    assert!(out.join("cap1.cbz").exists());
+    assert!(out.join("cap2.cbz").exists());
+    assert!(!out.join("otra.cbz").exists());
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn no_glob_treats_wildcards_as_literal_path() {
+    let dir = temp_dir("cli-noglob");
+    fs::write(dir.join("cap[1].pdf"), build_pdf(1, None)).unwrap();
+
+    // Sin --no-glob, `cap[1].pdf` se interpreta como glob: la clase [1]
+    // solo casaría "cap1.pdf", que no existe => 0 PDFs y código 0.
+    let out1 = dir.join("salida1");
+    let res = run(&dir, &["cap[1].pdf", out1.to_str().unwrap()]);
+    assert_eq!(res.code, Some(0), "stderr: {}", res.stderr);
+    assert!(!out1.join("cap[1].cbz").exists());
+
+    // Con --no-glob se trata como ruta literal y se convierte.
+    let out2 = dir.join("salida2");
+    let res = run(&dir, &["--no-glob", "cap[1].pdf", out2.to_str().unwrap()]);
+    assert_eq!(res.code, Some(0), "stderr: {}", res.stderr);
+    assert!(out2.join("cap[1].cbz").exists());
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn partial_batch_failure_exit_one_with_report() {
     let dir = temp_dir("cli-partial");
     fs::write(dir.join("bueno.pdf"), build_pdf(1, None)).unwrap();

@@ -1,6 +1,7 @@
 //! Validación de entrada y enumeración determinista de PDFs.
 
 use crate::error::{AppError, ErrorKind, Result};
+use glob::glob;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -67,6 +68,61 @@ pub fn find_pdfs(path: &Path) -> Result<(Vec<PathBuf>, Vec<String>)> {
     }
 
     pdfs.sort();
+    Ok((pdfs, errors))
+}
+
+/// Enumera los PDFs que cumple un patrón glob de shell (`*`, `?`, `[...]`,
+/// `**`), con la misma semántica que la expansión de patrones de un shell:
+/// los comodines no cruzan el separador de ruta, el patrón se evalúa
+/// componente a componente y `**` (como componente completo) recorre de
+/// forma recursiva.
+///
+/// Cada coincidencia se clasifica así:
+///
+/// - archivo con extensión `.pdf` (sin distinguir mayúsculas): se incluye;
+/// - directorio: se recursa dentro con [`find_pdfs`];
+/// - cualquier otro archivo: se ignora.
+///
+/// Un patrón sintácticamente inválido (p. ej. un `[` sin cerrar) es un
+/// error de configuración. Los errores de lectura durante la expansión (y
+/// los de recorrido de los directorios casados) se devuelven como
+/// diagnósticos, igual que en [`find_pdfs`]. El resultado se ordena de
+/// forma determinista y sin duplicados.
+pub fn find_pdfs_glob(pattern: &str) -> Result<(Vec<PathBuf>, Vec<String>)> {
+    let mut pdfs: Vec<PathBuf> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+
+    let paths = glob(pattern).map_err(|e| {
+        AppError::new(
+            ErrorKind::Config,
+            format!("Patrón de búsqueda inválido '{pattern}': {e}"),
+        )
+    })?;
+
+    for entry in paths {
+        match entry {
+            Ok(path) => {
+                if path.is_dir() {
+                    match find_pdfs(&path) {
+                        Ok((found, dir_errors)) => {
+                            pdfs.extend(found);
+                            errors.extend(dir_errors);
+                        }
+                        Err(e) => errors.push(e.to_string()),
+                    }
+                } else if path
+                    .extension()
+                    .map_or(false, |ext| ext.eq_ignore_ascii_case("pdf"))
+                {
+                    pdfs.push(path);
+                }
+            }
+            Err(e) => errors.push(format!("Error de expansión del patrón: {e}")),
+        }
+    }
+
+    pdfs.sort();
+    pdfs.dedup();
     Ok((pdfs, errors))
 }
 

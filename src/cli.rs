@@ -13,9 +13,17 @@ use std::path::PathBuf;
 #[derive(Parser, Debug, Clone)]
 #[command(author, version, about = "Convierte archivos PDF a CBZ")]
 pub struct Args {
-    /// Archivo PDF o carpeta de entrada (default: directorio actual)
+    /// Archivo PDF, carpeta o patrón glob de entrada (default: directorio
+    /// actual). Si contiene comodines (`*`, `?` o `[`) se interpreta como
+    /// patrón glob salvo que se indique `--no-glob`.
     #[arg(index = 1)]
     pub input: Option<PathBuf>,
+
+    /// Desactiva la interpretación de la entrada como patrón glob. Útil si
+    /// un nombre de archivo contiene literalmente `*`, `?` o `[` y se quiere
+    /// tratar como ruta.
+    #[arg(long = "no-glob", action = ArgAction::SetTrue)]
+    pub no_glob: bool,
 
     /// Carpeta de salida para los CBZ (default: directorio actual).
     /// Si se especifica, se crea si no existe.
@@ -124,6 +132,7 @@ impl Default for Args {
         Args {
             input: None,
             output: None,
+            no_glob: false,
             dpi: None,
             quality: None,
             workers: None,

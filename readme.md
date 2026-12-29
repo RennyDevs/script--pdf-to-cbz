@@ -5,6 +5,7 @@ Convierte archivos PDF a formato **CBZ** (ZIP con imágenes comprimidas), ideal 
 ## Características
 
 - ✅ Conversión por lotes de todos los PDFs en un directorio
+- ✅ **Entrada por patrón glob**: el primer argumento puede ser un patrón de shell (`cap*`, `capeta/*cap*`, `**/*temp*`) en vez de una ruta; se convierten los PDFs que lo cumplan
 - ✅ Procesamiento paralelo (multithreading) configurable
 - ✅ Compresión automática a formato CBZ
 - ✅ **Conservación del PDF original por defecto**: los PDFs nunca se eliminan salvo permiso explícito (`--delete-pdf`), y solo después de publicar el CBZ final
@@ -177,6 +178,35 @@ cargo run --release -- --dpi-config dpi.config
 cargo run --release -- comics cbzs --dpi 300 --quality 92 --workers 6 --force --invert --grayscale
 ```
 
+**Entrada por patrón glob** — convierte los PDFs cuyo nombre (o ruta) cumpla el patrón en vez de indicar una ruta concreta:
+
+```bash
+cargo run --release -- 'cap*.pdf' cbzs
+cargo run --release -- 'capeta/*cap*' cbzs
+cargo run --release -- 'capeta*/*temp*' cbzs
+cargo run --release -- '**/*cap*.pdf' cbzs
+```
+
+### Entrada como patrón glob
+
+Si `<entrada>` contiene comodines (`*`, `?` o `[`), se interpreta como un patrón glob de shell en vez de como ruta literal:
+
+| Comodín  | Significado                                                                       |
+|----------|-----------------------------------------------------------------------------------|
+| `*`      | Cualquier secuencia de caracteres (incluida la vacía), sin cruzar `/`             |
+| `?`      | Exactamente un carácter                                                           |
+| `[abc]`  | Un carácter de la clase; `[a-z]` indica rango; `[!abc]` o `[^abc]` lo niega       |
+| `**`     | Como componente completo: cruza directorios (búsqueda recursiva)                  |
+
+Reglas del modo glob:
+
+- El patrón se evalúa componente a componente: `cap*` solo inspecciona el directorio actual, mientras que `capeta/*cap*` inspecciona el interior de `capeta/`.
+- Las coincidencias que son archivos `.pdf` se convierten; las que son directorios se recursan (se convierten los PDFs que contengan); el resto de archivos se ignora.
+- Los comodines no cruzan el separador de ruta; para buscar a cualquier profundidad usa `**` (p. ej. `**/*cap*.pdf`).
+- Un patrón inválido (p. ej. un `[` sin cerrar) aborta el lote con un error de configuración; si no hay coincidencias, el lote termina con código 0 (igual que cuando la carpeta no tiene PDFs).
+- En Linux/macOS entrecomilla el patrón (`'cap*'`) para que el shell no lo expanda antes de pasárselo al programa; en Windows no es necesario.
+- Si un nombre de archivo contiene literalmente `*`, `?` o `[` y quieres tratarlo como ruta, desactiva el modo glob con `--no-glob`.
+
 ## Calidad de imagen
 
 Se aplican los filtros en este orden sobre cada página renderizada:
@@ -190,7 +220,8 @@ Se aplican los filtros en este orden sobre cada página renderizada:
 
 | Argumento         | Por defecto | Descripción                                          |
 |-------------------|-------------|------------------------------------------------------|
-| `<entrada>`       | `.`         | Archivo PDF o carpeta con los PDFs a convertir       |
+| `<entrada>`       | `.`         | Archivo PDF, carpeta o patrón glob (`*`, `?`, `[...]`, `**`) de los PDFs a convertir |
+| `--no-glob`       | —           | Interpreta `<entrada>` como ruta literal aunque contenga comodines |
 | `<salida>`        | `.`         | Carpeta donde se guardarán los CBZ                   |
 | `--dpi`           | `200`       | Resolución en DPI para el renderizado                |
 | `--quality`       | `90`        | Calidad de compresión JPEG (1–100)                   |

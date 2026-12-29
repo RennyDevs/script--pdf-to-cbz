@@ -23,7 +23,7 @@ pub use conversion::{
     pdf::render_pdf_to_images,
     pipeline::pdf_to_cbz,
 };
-pub use discovery::{detect_output_collisions, find_pdfs, validate_pdf_magic};
+pub use discovery::{detect_output_collisions, find_pdfs, find_pdfs_glob, validate_pdf_magic};
 pub use image::filters::{
     adjust_brightness_contrast_gamma, average_luminance, binarize, invert_colors_preserving_range,
     meets_threshold, to_grayscale,
@@ -89,13 +89,29 @@ pub fn run(args: &Args) -> Result<i32> {
         return Ok(1);
     }
 
+    // Si la entrada contiene comodines de shell (*, ?, [) y --no-glob no
+    // está activo, se interpreta como patrón glob en vez de ruta literal.
+    let raw_input = input_path.to_string_lossy().into_owned();
+    let has_wildcards =
+        raw_input.contains('*') || raw_input.contains('?') || raw_input.contains('[');
+
     // errores de recorrido y lectura explícitos, extensión .pdf sin
     // distinguir mayúsculas/minúsculas y orden determinista.
-    let (pdfs, walk_errors) = match find_pdfs(&input_path) {
-        Ok(pair) => pair,
-        Err(e) => {
-            eprintln!("❌ {}", e.full_message());
-            return Ok(1);
+    let (pdfs, walk_errors) = if has_wildcards && !args.no_glob {
+        match find_pdfs_glob(&raw_input) {
+            Ok(pair) => pair,
+            Err(e) => {
+                eprintln!("❌ {}", e.full_message());
+                return Ok(1);
+            }
+        }
+    } else {
+        match find_pdfs(&input_path) {
+            Ok(pair) => pair,
+            Err(e) => {
+                eprintln!("❌ {}", e.full_message());
+                return Ok(1);
+            }
         }
     };
 
@@ -235,7 +251,7 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::collections::HashSet;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     // ------------------------------------------------------------------
@@ -264,6 +280,107 @@ mod tests {
             PathBuf::from("/b/libro2.PDF"),
         ];
         assert!(detect_output_collisions(&pdfs).is_ok());
+    }
+
+    // ------------------------------------------------------------------
+    // Tests de descubrimiento por glob
+    // ------------------------------------------------------------------
+
+    /// Crea un archivo (con magic bytes de PDF) en `path`, creando los
+    /// directorios padre que falten.
+    fn write_pdf_file(path: &Path) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, b"%PDF-1.4\n").unwrap();
+    }
+
+    #[test]
+    fn glob_star_matches_pdf_files_only() {
+        let dir = test_dir("glob-star");
+        write_pdf_file(&dir.join("cap1.pdf"));
+        write_pdf_file(&dir.join("cap2.PDF"));
+        write_pdf_file(&dir.join("nota.txt"));
+
+        let (pdfs, errors) = find_pdfs_glob(&format!("{}/*cap*", dir.display())).unwrap();
+        assert!(errors.is_empty());
+        // nota.txt se ignora; cap2.PDF entra porque la extensión no
+        // distingue mayúsculas.
+        assert_eq!(pdfs, vec![dir.join("cap1.pdf"), dir.join("cap2.PDF")]);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn glob_recurses_into_matched_directories() {
+        let dir = test_dir("glob-recursion");
+        write_pdf_file(&dir.join("cap1.pdf"));
+        write_pdf_file(&dir.join("sub").join("cap3.pdf"));
+        write_pdf_file(&dir.join("sub").join("nota.txt"));
+
+        // El comodín también casa el directorio `sub`: se recursa dentro y
+        // se toman solo sus PDFs.
+        let (pdfs, errors) = find_pdfs_glob(&format!("{}/*", dir.display())).unwrap();
+        assert!(errors.is_empty());
+        assert_eq!(
+            pdfs,
+            vec![dir.join("cap1.pdf"), dir.join("sub").join("cap3.pdf")]
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn glob_question_mark_and_char_class() {
+        let dir = test_dir("glob-classes");
+        write_pdf_file(&dir.join("vol1.pdf"));
+        write_pdf_file(&dir.join("vol2.pdf"));
+        write_pdf_file(&dir.join("vol10.pdf"));
+
+        // `?` casa exactamente un carácter: vol10.pdf queda fuera.
+        let (pdfs, _) = find_pdfs_glob(&format!("{}/vol?.pdf", dir.display())).unwrap();
+        assert_eq!(pdfs, vec![dir.join("vol1.pdf"), dir.join("vol2.pdf")]);
+
+        // Clase de caracteres con enumeración.
+        let (pdfs, _) = find_pdfs_glob(&format!("{}/vol[12].pdf", dir.display())).unwrap();
+        assert_eq!(pdfs, vec![dir.join("vol1.pdf"), dir.join("vol2.pdf")]);
+
+        // Clase negada: ningún archivo coincide.
+        let (pdfs, errors) =
+            find_pdfs_glob(&format!("{}/vol[!12].pdf", dir.display())).unwrap();
+        assert!(pdfs.is_empty());
+        assert!(errors.is_empty());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn glob_wildcards_in_directory_components() {
+        let dir = test_dir("glob-dircomp");
+        write_pdf_file(&dir.join("capeta1").join("cap-01.pdf"));
+        write_pdf_file(&dir.join("capeta2").join("otro.pdf"));
+
+        // Los comodines también valen para componentes de directorio.
+        let (pdfs, errors) =
+            find_pdfs_glob(&format!("{}/capeta*/*cap*", dir.display())).unwrap();
+        assert!(errors.is_empty());
+        assert_eq!(pdfs, vec![dir.join("capeta1").join("cap-01.pdf")]);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn glob_invalid_pattern_is_config_error() {
+        // Corchete sin cerrar: error de configuración, no de E/S.
+        let err = find_pdfs_glob("abc[def").unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Config);
+        assert!(err.to_string().contains("abc[def"));
+    }
+
+    #[test]
+    fn glob_no_matches_returns_empty_list() {
+        let dir = test_dir("glob-nomatch");
+        write_pdf_file(&dir.join("cap1.pdf"));
+        let (pdfs, errors) = find_pdfs_glob(&format!("{}/*nada*", dir.display())).unwrap();
+        assert!(pdfs.is_empty());
+        assert!(errors.is_empty());
+        fs::remove_dir_all(&dir).ok();
     }
 
     // ------------------------------------------------------------------
