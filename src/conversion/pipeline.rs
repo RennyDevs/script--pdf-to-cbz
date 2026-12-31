@@ -1,13 +1,14 @@
 //! Coordinación por PDF, workers y reintentos.
 
 use indicatif::MultiProgress;
+use rayon::ThreadPool;
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
 use crate::config::{ConversionSettings, RuntimeSettings};
-use crate::conversion::archive::{temp_cbz_path, write_cbz_atomic};
-use crate::conversion::pdf::render_pdf_to_images;
+use crate::conversion::archive::{temp_cbz_path, CbzArchiveWriter};
+use crate::conversion::stream::{page_capacity, stream_pdf_to_writer};
 use crate::error::{AppError, ErrorKind, Result};
 
 /// Retardo entre reintentos: backoff acotado (50 ms por intento, tope
@@ -54,14 +55,23 @@ where
     }
 }
 
-/// Procesa un único PDF: renderiza, escribe el CBZ de forma atómica y
-/// opcionalmente elimina el original.
+/// Procesa un único PDF: renderiza las páginas con streaming (cola acotada) y
+/// escribe el CBZ de forma atómica, publicándolo solo si todo quedó completo;
+/// opcionalmente elimina el original después.
 ///
 /// La renderización y la escritura del CBZ se ejecutan con la política de
 /// reintentos de [`retry_operation`]: solo los errores recuperables se
-/// repiten. La eliminación del original ocurre después de publicar el CBZ
-/// final y fuera del bucle de reintentos: si falla, el CBZ ya existe y
-/// volver a renderizar la conversión completa sería incorrecto.
+/// repiten. Las páginas se entregan al escritor ZIP en el orden original
+/// aunque se rendericen fuera de orden, y como mucho [`page_capacity`]
+/// páginas por PDF permanecen en memoria a la vez.
+///
+/// `pool` es el pool de renderizado compartido por todo el lote:
+/// el paralelismo de páginas se reparte entre todos los PDFs del lote en vez
+/// de crear un pool por PDF.
+///
+/// La eliminación del original ocurre después de publicar el CBZ final y
+/// fuera del bucle de reintentos: si falla, el CBZ ya existe y volver a
+/// renderizar la conversión completa sería incorrecto.
 pub fn pdf_to_cbz(
     pdf_path: &Path,
     output_dir: &Path,
@@ -69,6 +79,7 @@ pub fn pdf_to_cbz(
     runtime: &RuntimeSettings,
     dpi_override: Option<u32>,
     progress: &MultiProgress,
+    pool: &ThreadPool,
 ) -> Result<bool> {
     let stem = pdf_path
         .file_stem()
@@ -95,22 +106,34 @@ pub fn pdf_to_cbz(
         conversion.dpi = dpi;
     }
 
-    // Fase 1 (reintentable): renderizar páginas y escribir el CBZ de forma
-    // atómica (temporal único + rename).
+    let capacity = page_capacity(runtime.workers);
+
+    // Fase 1 (reintentable): renderizar con streaming y escribir el CBZ de
+    // forma atómica (temporal único + rename). El escritor se crea de forma
+    // anticipada; si el PDF no produce entradas (sin páginas o fallo), su
+    // `Drop` elimina el temporal sin publicar nada.
     let produced = retry_operation(
         runtime.max_retries,
         |_| -> Result<bool> {
-            let images = render_pdf_to_images(
+            let temp_path = temp_cbz_path(output_dir, &stem);
+            let mut writer = CbzArchiveWriter::create(&temp_path)?;
+
+            let written = stream_pdf_to_writer(
                 pdf_path,
                 &conversion,
                 runtime.workers > 1,
+                capacity,
+                pool,
                 progress,
+                &mut |name: &str, bytes: &[u8]| writer.add_entry(name, bytes),
             )?;
-            if images.is_empty() {
+
+            if written == 0 {
+                // PDF sin páginas: no se publica un CBZ vacío; el `Drop` del
+                // escritor borra el temporal.
                 return Ok(false);
             }
-            let temp_path = temp_cbz_path(output_dir, &stem);
-            write_cbz_atomic(&temp_path, &cbz_path, &images)?;
+            writer.finish(&cbz_path)?;
             Ok(true)
         },
         |attempt, total_attempts, error| {

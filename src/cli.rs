@@ -36,6 +36,9 @@ pub struct Args {
     #[arg(long = "quality")]
     pub quality: Option<u8>,
 
+    /// Hilos de renderizado de páginas (presupuesto global compartido por
+    /// todo el lote: coordina los PDFs y renderiza sus páginas; la cola de
+    /// cada PDF retiene como mucho min(2×workers, 32) páginas).
     #[arg(long = "workers")]
     pub workers: Option<usize>,
 

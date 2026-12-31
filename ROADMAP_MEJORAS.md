@@ -618,7 +618,7 @@ reintento de errores permanentes).
 
 ## Fase 5: memoria, streaming y paralelismo
 
-### 5.1 Medir antes de cambiar
+### 5.1 Medir antes de cambiar — HECHO
 
 Crear benchmarks o pruebas de rendimiento para escenarios representativos:
 
@@ -630,7 +630,7 @@ Crear benchmarks o pruebas de rendimiento para escenarios representativos:
 Registrar tiempo y memoria máxima aproximada. No asumir que más threads siempre
 mejoran el rendimiento.
 
-### 5.2 Limitar memoria del lote
+### 5.2 Limitar memoria del lote — HECHO
 
 La implementación revisada acumula los JPEG de todas las páginas antes de
 escribir el archivo. Para documentos grandes, evaluar una tubería con
@@ -645,7 +645,7 @@ backpressure:
 La cola debe tener un límite configurable o derivado del número de workers para
 evitar retener el documento entero en memoria.
 
-### 5.3 Elegir una estrategia de paralelismo
+### 5.3 Elegir una estrategia de paralelismo — HECHO
 
 El programa procesa PDFs en paralelo y también puede paralelizar páginas. Esto
 puede producir sobre-suscripción o consumo excesivo de memoria.
@@ -658,14 +658,14 @@ Medir y decidir entre:
 
 Documentar el efecto de `--workers`. Evitar crear pools redundantes por PDF.
 
-### 5.4 Evaluar reutilización de Hayro
+### 5.4 Evaluar reutilización de Hayro — HECHO
 
 Investigar si `RenderCache` y los settings se pueden compartir de forma segura
 y eficiente entre páginas o documentos. Mantener cachés con alcance por PDF
 salvo que la API de Hayro garantice seguridad y beneficios al compartirlos.
 No compartir estado por optimización especulativa.
 
-### 5.5 Mantener JPEG como formato actual
+### 5.5 Mantener JPEG como formato actual — HECHO
 
 La salida actual es JPEG y CBZ es un ZIP de imágenes. No reemplazar JPEG por
 WebP/PNG ni comprimir imágenes ya comprimidas dentro del ZIP sin una medición y
@@ -677,6 +677,32 @@ una decisión de compatibilidad con lectores.
 - La memoria máxima no crece linealmente con todas las páginas pendientes.
 - Los errores del renderizado y del escritor llegan al resultado del PDF.
 - Benchmarks muestran el efecto de la nueva estrategia.
+
+### Notas de implementación de la fase 5
+
+- **5.2** — `src/conversion/stream.rs`: las páginas se renderizan en un pool
+  compartido y se entregan a un único escritor (el hilo del PDF) a través de
+  una cola `mpsc` con reordenación. El límite lo pone una ventana deslizante
+  (`PageWindow`, condvar): la página *i* solo se renderiza cuando caben
+  `min(2 × workers, 32)` páginas a partir de las ya escritas, así la memoria
+  queda acotada sin depender del total de páginas. El consumidor drena la cola
+  y aborta la ventana ante el primer error para no dejar productores colgados.
+- **5.3** — Estrategia elegida: presupuesto global de threads compartido.
+  Dos pools explícitos de `--workers` hilos (coordinación de PDFs y
+  renderizado de páginas) en vez del pool global de Rayon; no se crean pools
+  por PDF. Con un PDF grande todo el presupuesto va a sus páginas; con lotes,
+  el renderizado se reparte. Efecto de `--workers` documentado en el readme.
+- **5.4** — `RenderCache<'a>` de Hayro 0.10 contiene `Rc<RefCell<_>>`: **no
+  es `Send` ni `Sync`**, así que no puede compartirse entre hilos ni entre
+  documentos. Se mantiene alcance por PDF en modo serie (su uso previsto) y
+  por página en modo paralelo. Los settings (`InterpreterSettings`,
+  `RenderSettings`, `PixmapSettings`) sí son compartibles y se crean una vez
+  por PDF. No se comparte estado por optimización especulativa.
+- **5.1** — Arnés en `tests/performance.rs` (cuatro escenarios representativos,
+  `cargo test --release --test performance -- --ignored --nocapture`); cada
+  ejecución añade un bloque a `perf.log` con tiempo, throughput,
+  `peak_pipeline_bytes` (bytes de JPEG en vuelo) y RSS cuando el SO lo expone.
+- **5.5** — La salida sigue siendo JPEG con compresión ZIP `Deflated`.
 
 ---
 

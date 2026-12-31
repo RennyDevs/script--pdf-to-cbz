@@ -19,9 +19,9 @@ pub use config::{
     RuntimeSettings, load_config, parse_dpi_config, resolve_settings, validate_settings,
 };
 pub use conversion::{
-    archive::{temp_cbz_path, write_cbz_atomic},
-    pdf::render_pdf_to_images,
+    archive::{temp_cbz_path, CbzArchiveWriter},
     pipeline::pdf_to_cbz,
+    stream::{page_capacity, peak_inflight_bytes, reset_stream_metrics, stream_pdf_to_writer},
 };
 pub use discovery::{detect_output_collisions, find_pdfs, find_pdfs_glob, validate_pdf_magic};
 pub use image::filters::{
@@ -143,6 +143,29 @@ pub fn run(args: &Args) -> Result<i32> {
     let progress = MultiProgress::new();
     let global_bar = create_global_bar(total, &progress);
 
+    // Estrategia de paralelismo: dos pools explícitos de `--workers` hilos
+    // cada uno, en vez del pool global de Rayon:
+    //
+    // - `batch_pool`: coordina la conversión de los PDFs del lote en
+    //   paralelo (un PDF por hilo); su hilo ejecuta además el consumidor
+    //   que escribe el CBZ.
+    // - `render_pool`: renderiza las páginas. Al ser compartido por todos
+    //   los PDFs del lote, `--workers` es el presupuesto global de hilos de
+    //   renderizado (no se crean pools redundantes por PDF) y la memoria del
+    //   pipeline queda acotada (ver `conversion::stream`).
+    //
+    // Los hilos del consumidor/escritura y del renderizado solapan trabajo:
+    // en régimen el programa usa hasta ~2×workers hilos activos más un hilo
+    // productor por PDF en curso (que queda aparcado esperando su pool).
+    let batch_pool = match build_pool("coordinación de PDFs", settings.runtime.workers) {
+        Some(pool) => pool,
+        None => return Ok(1),
+    };
+    let render_pool = match build_pool("renderizado de páginas", settings.runtime.workers) {
+        Some(pool) => pool,
+        None => return Ok(1),
+    };
+
     // Leer configuración de DPI por archivo si se proporciona.
     let dpi_config = match args.dpi_config.as_ref() {
         Some(p) => match parse_dpi_config(p.as_path()) {
@@ -160,10 +183,7 @@ pub fn run(args: &Args) -> Result<i32> {
 
     // `had_errors` es verdadero si al menos una conversión falló o hubo
     // errores de recorrido; en ese caso el proceso termina con código no cero.
-    let had_errors = ThreadPoolBuilder::new()
-        .num_threads(settings.runtime.workers)
-        .build()
-        .unwrap()
+    let had_errors = batch_pool
         .install(|| {
             let results: Vec<DomainResult<bool>> = pdfs
                 .into_par_iter()
@@ -187,6 +207,7 @@ pub fn run(args: &Args) -> Result<i32> {
                         &settings.runtime,
                         dpi_override,
                         &progress,
+                        &render_pool,
                     ) {
                         Ok(success) => Ok(success),
                         Err(error) => {
@@ -229,6 +250,22 @@ pub fn run(args: &Args) -> Result<i32> {
         Ok(1)
     } else {
         Ok(0)
+    }
+}
+
+/// Construye un pool de Rayon con `threads` hilos.
+///
+/// Devuelve `None` (con un mensaje en stderr) si el sistema no permite crear
+/// el pool; el llamante debe terminar con código de salida no cero.
+fn build_pool(name: &str, threads: usize) -> Option<rayon::ThreadPool> {
+    match ThreadPoolBuilder::new().num_threads(threads).build() {
+        Ok(pool) => Some(pool),
+        Err(e) => {
+            eprintln!(
+                "❌ No se pudo crear el pool de {name} ({threads} workers): {e}"
+            );
+            None
+        }
     }
 }
 

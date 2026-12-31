@@ -5,6 +5,12 @@
 //! Los fixtures NO son archivos binarios distribuidos: cada PDF se construye
 //! en tiempo de ejecución con `build_pdf`, de modo que son pequeños,
 //! deterministas y redistribuibles (sin documentos con derechos de autor).
+//!
+//! Cada archivo de test (`tests/*.rs`) compila este módulo por su cuenta, y no
+//! todos usan el mismo subconjunto de helpers (p. ej. `performance.rs` solo
+//! necesita `build_pdf`/`temp_dir`). Se permite dead_code a nivel de módulo
+//! para que los helpers que un binario concreto no utilice no generen ruido.
+#![allow(dead_code)]
 
 use std::fs;
 use std::path::{Path, PathBuf};

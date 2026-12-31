@@ -6,7 +6,8 @@ Convierte archivos PDF a formato **CBZ** (ZIP con imágenes comprimidas), ideal 
 
 - ✅ Conversión por lotes de todos los PDFs en un directorio
 - ✅ **Entrada por patrón glob**: el primer argumento puede ser un patrón de shell (`cap*`, `capeta/*cap*`, `**/*temp*`) en vez de una ruta; se convierten los PDFs que lo cumplan
-- ✅ Procesamiento paralelo (multithreading) configurable
+- ✅ Procesamiento paralelo (multithreading) configurable con `--workers`
+- ✅ **Streaming de páginas con memoria acotada**: las páginas se renderizan en paralelo y se escriben en el CBZ conforme llegan (cola con ventana deslizante), sin retener el documento entero en memoria; el orden de páginas se preserva siempre
 - ✅ Compresión automática a formato CBZ
 - ✅ **Conservación del PDF original por defecto**: los PDFs nunca se eliminan salvo permiso explícito (`--delete-pdf`), y solo después de publicar el CBZ final
 - ✅ Escritura atómica del CBZ (archivo temporal + rename): un fallo no deja CBZ parciales ni trunca el destino
@@ -48,8 +49,9 @@ filtros y conversión sin depender de la ejecución del binario:
 - **`src/config.rs`** — fuentes de configuración (TOML y DPI por archivo), settings efectivos (`ConversionSettings`, `RuntimeSettings`), precedencia y validación.
 - **`src/discovery.rs`** — validación de entrada y enumeración determinista de PDFs.
 - **`src/image/filters.rs`** — filtros puros de RGB.
-- **`src/conversion/pdf.rs`** — renderizado Hayro de PDFs a imágenes.
-- **`src/conversion/archive.rs`** — escritura atómica de CBZ.
+- **`src/conversion/pdf.rs`** — apertura de PDFs y renderizado Hayro página a página.
+- **`src/conversion/stream.rs`** — pipeline de páginas con cola acotada y backpressure (orden, reintentos de métricas y ventana de memoria).
+- **`src/conversion/archive.rs`** — escritura atómica e incremental de CBZ.
 - **`src/conversion/pipeline.rs`** — coordinación por PDF, workers y reintentos.
 - **`src/reporting.rs`** — progreso, resumen y reporte de fallos.
 - **`src/error.rs`** — tipos de error de dominio.
@@ -82,8 +84,9 @@ cbzforge/
 │   │   └── filters.rs     # Filtros puros de RGB
 │   ├── conversion/
 │   │   ├── mod.rs
-│   │   ├── pdf.rs         # Renderizado Hayro de PDFs a JPEG
-│   │   ├── archive.rs     # Escritura atómica de CBZ (ZIP)
+│   │   ├── pdf.rs         # Apertura y renderizado Hayro de páginas
+│   │   ├── stream.rs      # Pipeline de páginas: cola acotada + orden
+│   │   ├── archive.rs     # Escritura atómica e incremental de CBZ (ZIP)
 │   │   └── pipeline.rs    # Coordinación por PDF, workers y reintentos
 │   ├── reporting.rs       # Progreso, resumen y reporte de fallos
 │   └── error.rs           # Tipos de error de dominio
@@ -225,7 +228,7 @@ Se aplican los filtros en este orden sobre cada página renderizada:
 | `<salida>`        | `.`         | Carpeta donde se guardarán los CBZ                   |
 | `--dpi`           | `200`       | Resolución en DPI para el renderizado                |
 | `--quality`       | `90`        | Calidad de compresión JPEG (1–100)                   |
-| `--workers`       | `4`         | Número de workers en paralelo                        |
+| `--workers`       | `4`         | Hilos de renderizado de páginas (presupuesto global compartido por todo el lote; ver «Paralelismo y memoria») |
 | `--force`         | —           | Sobrescribe CBZs existentes sin preguntar            |
 | `--keep-pdf`      | —           | (Obsoleto, no-op) Los PDFs ya se conservan por defecto |
 | `--no-keep-pdf`   | —           | Anula un `keep-pdf = true` del TOML (la opción está obsoleta) |
@@ -286,6 +289,50 @@ deterministas para la misma entrada:
 Cada reintento se informa por stderr indicando el intento actual, el total y
 el error; si todos los intentos fallan, `errores.log` conserva la cadena
 completa del último error.
+
+## Paralelismo y memoria
+
+`--workers` es el **presupuesto global de hilos de renderizado** compartido
+por todo el lote (no se crea un pool por PDF):
+
+- Un pool de `--workers` hilos **coordina los PDFs** del lote en paralelo;
+  el hilo de cada PDF ejecuta además el consumidor que escribe su CBZ.
+- Un segundo pool de `--workers` hilos **renderiza las páginas** de todos los
+  PDFs a la vez. Con un solo PDF grande, todo el presupuesto se dedica a sus
+  páginas; con lotes, el renderizado se reparte entre los PDFs activos.
+- En régimen el programa usa hasta ~2×`--workers` hilos activos (más un hilo
+  productor aparcado por PDF en curso). Más workers no siempre es más rápido:
+  el cuello de botella suele ser el renderizado de páginas.
+
+**Memoria acotada por PDF**: cada PDF mantiene como mucho
+`min(2 × --workers, 32)` páginas "en vuelo" (renderizándose, en la cola o
+esperando su turno de escritura) gracias a una ventana deslizante con
+backpressure. La memoria del pipeline no crece con el número total de páginas
+de un documento grande; el orden de las páginas se preserva aunque se
+rendericen fuera de orden.
+
+**Cachés de Hayro** (`RenderCache`): no son `Send`/`Sync` (internamente usan
+`Rc<RefCell<_>>`), así que no pueden compartirse entre hilos. En modo paralelo
+se crea una caché por página y en modo serie una caché por PDF (su uso
+previsto); los settings de renderizado sí se comparten por PDF.
+
+**Formato de salida**: se mantiene JPEG dentro del CBZ (ZIP de imágenes) con
+compresión `Deflated`, sin cambios respecto a versiones anteriores.
+
+## Rendimiento
+
+El proyecto incluye pruebas de rendimiento representativas (PDF pequeño,
+PDF grande, páginas de alta resolución y lote de PDFs pequeños) que miden
+tiempo, throughput y memoria máxima aproximada del pipeline:
+
+```bash
+cargo test --release --test performance -- --ignored --nocapture
+```
+
+Cada ejecución añade un bloque con marca de tiempo a `perf.log` en la raíz
+del proyecto (histórico conservado). Las métricas de memoria son:
+`peak_pipeline_bytes` (pico de bytes de JPEG en vuelo, portable) y
+`rss_actual` (RSS del proceso, disponible en Linux).
 
 ## Licencia
 
